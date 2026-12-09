@@ -1,0 +1,53 @@
+func half(int n) -> float {
+    return n / 2;
+}
+
+func main() {
+    float a = 1.5;
+    float b = 2.25;
+    print(a + b);
+    print(a * b);
+    print(b - a);
+    print(b / a);
+    print(a);
+    print(3.0);
+    print(-1.5 + 2.0);
+
+    int n = 7;
+    print([float]n / 2.0);
+    float f = [float]n;
+    print(f);
+    print([int]f);
+    print([int]3.75);
+
+    int cnt = 3;
+    print(f + cnt);
+    print(cnt + f);
+
+    float from_int = 5;
+    print(from_int);
+
+    int truncated = 9.99;
+    print(truncated);
+
+    if (a < b) {
+        print(111);
+    } else {
+        print(222);
+    }
+
+    if (1.5 == a) {
+        print(333);
+    }
+
+    float arrf[3];
+    arrf[0] = 0.5;
+    arrf[1] = 1.5;
+    arrf[2] = 2.5;
+    print(arrf[0] + arrf[2]);
+
+    print(half(7));
+
+    float neg = -a;
+    print(neg);
+}

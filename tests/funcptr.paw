@@ -1,0 +1,23 @@
+func add(int a, int b) -> int {
+    return a + b;
+}
+
+func mul(int a, int b) -> int {
+    return a * b;
+}
+
+func main() {
+    funcptr op = add;
+    print(op(20, 22));
+
+    op = mul;
+    print(op(6, 7));
+
+    int local_op = add;
+    print(local_op(1, 2));
+
+    funcptr counter = add;
+    int total = counter(40, 2);
+    print(total);
+    print(counter(0, 1));
+}

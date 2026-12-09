@@ -43,6 +43,7 @@ int errcnt = 0;
 ">>"                    { return(SHR); }
 
 "func"                  { return(FUNC); }
+"funcptr"               { return(FUNCPTR); }
 "int"                   { return(INT); }
 "char"                  { return(CHAR); }
 "const"                 { return(CONST); }
@@ -52,12 +53,24 @@ int errcnt = 0;
 "extern"		{ return(EXTERN); }
 "lib"			{ return(LIB); }
 "if"                    { return(IF); }
+"else"                  { return(ELSE); }
 "while"                 { return(WHILE); }
 "break"                 { return(BREAK); }
 "continue"              { return(CONTINUE); }
+"switch"                { return(SWITCH); }
+"case"                  { return(CASE); }
+"default"               { return(DEFAULT); }
+"float"                 { return(FLOAT); }
 
 {IDENT_HEAD}({IDENT_HEAD}|{DIGIT})* {
     return(IDENTIFIER);
+}
+
+{DIGIT}+\.{DIGIT}+([eE][+-]?{DIGIT}+)? {
+    return(CONSTANT);
+}
+{DIGIT}+[eE][+-]?{DIGIT}+ {
+    return(CONSTANT);
 }
 
 0[xX]{HEX_DIGIT}+{INT_SUFFIX}? {
@@ -83,7 +96,7 @@ L?\"(\\.|[^\"\\\n])*\" {
 \n                      { tok_col = 1; }
 [ \t\v\f]+              { /* Skip whitespace */ }
 
-";"|"="|"+"|"-"|"*"|"/"|"("|")"|"{"|"}"|","|"<"|">"|"!"|"&"|"|"|"%"|"~"|"^"|"."|"#"|"["|"]" {
+";"|"="|"+"|"-"|"*"|"/"|"("|")"|"{"|"}"|","|"<"|">"|"!"|"&"|"|"|"%"|"~"|"^"|"."|"#"|"["|"]"|":" {
     return yytext[0];
 }
 

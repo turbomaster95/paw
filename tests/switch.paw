@@ -1,0 +1,59 @@
+func classify(int n) -> int {
+    int r = 0;
+    switch (n) {
+        case 0:
+            r = 100;
+            break;
+        case 1:
+            r = 101;
+            break;
+        case 2:
+            r = 102;
+            break;
+        case 5:
+            r = 105;
+            break;
+        default:
+            r = 999;
+            break;
+    }
+    return r;
+}
+
+func main() {
+    print(classify(0));
+    print(classify(1));
+    print(classify(2));
+    print(classify(5));
+    print(classify(3));
+    print(classify(-1));
+    print(classify(1000));
+
+    int x = 2;
+    switch (x) {
+        case 2:
+            print(222);
+        case 3:
+            print(333);
+            break;
+        default:
+            print(999);
+            break;
+    }
+
+    int i = 0;
+    while (i < 3) {
+        switch (i) {
+            case 0:
+                print(10);
+                break;
+            case 1:
+                print(11);
+                break;
+            default:
+                print(12);
+                break;
+        }
+        i = i + 1;
+    }
+}

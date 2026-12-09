@@ -52,7 +52,10 @@
     X(AST_NEQ) \
     X(AST_CONTINUE_STMT) \
     X(AST_BREAK_STMT) \
-    X(AST_IF_STMT)
+    X(AST_IF_STMT) \
+    X(AST_SWITCH_STMT) \
+    X(AST_CASE_STMT) \
+    X(AST_FLOAT_DECL)
 
 typedef enum {
 #define DEFINE_ENUM(name) name,

@@ -517,7 +517,29 @@ static void custom_syscalls(VM *vm, Memory *mem, u32 sys_code) {
         case PAW_SYS_PRINTF: {
             const char *fmt = VM_get_string(vm, vm->regs[0]);
 
-            if (fmt) {
+            if (fmt && (strstr(fmt, "%f") || strstr(fmt, "%."))) {
+                int arg = 1;
+                for (const char *p = fmt; *p;) {
+                    if (p[0] == '%' && p[1] == '%') { putchar('%'); p += 2; continue; }
+                    if (p[0] == '%') {
+                        char spec[16];
+                        size_t n = 0;
+                        spec[n++] = '%'; p++;
+                        while (*p && ((*p >= '0' && *p <= '9') || *p == '.') && n < sizeof(spec) - 2) spec[n++] = *p++;
+                        spec[n++] = *p;
+                        spec[n] = '\0';
+                        if (*p) p++;
+                        if (spec[n - 1] == 'f' && arg <= 15) {
+                            printf(spec, (double)VM_reg_to_float(vm->regs[arg++]));
+                        } else if (arg <= 15) {
+                            VM_printf(vm, mem, arg, 1, spec);
+                            arg++;
+                        }
+                        continue;
+                    }
+                    putchar(*p++);
+                }
+            } else if (fmt) {
                 VM_printf(vm, mem, 1, 15, fmt);
             } else {
                 fprintf(stderr, "DEBUG: String was NULL!\n");
@@ -724,6 +746,9 @@ int main(int argc, char **argv) {
         if (VM_import_stream(vm, f, mem, &prog_len, load_vaddr) == 0) {
             printf("Disassembled %s (size: %ld)\n", argv[2], prog_len);
             VM_disassemble_stream(mem->rom, prog_len, stdout);
+            for (u32 i = 0; i < vm->exception_count; i++) {
+                printf("EXCEPTION %u: try [%" FMT_WORD_DEC ", %" FMT_WORD_DEC ") -> catch %" FMT_WORD_DEC "\n", i, vm->exceptions[i].try_start_pc, vm->exceptions[i].try_end_pc, vm->exceptions[i].catch_pc);
+            }
             fclose(f);
             nu_mm_destroy(g_mm);
             return 0;
@@ -750,7 +775,19 @@ int main(int argc, char **argv) {
     current_filename = argv[1];
     vm->syscall_handler = custom_syscalls;
 
-    int ret = VM_run_file(current_filename, mem, vm, load_vaddr);
+
+    int ret = -1;
+    {
+        FILE *f = fopen(current_filename, "rb");
+        if (f) {
+            size_t prog_len = 0;
+            if (VM_import_stream(vm, f, mem, &prog_len, load_vaddr) == 0) {
+                VM_run(vm, mem->rom, prog_len, mem);
+                ret = VM_last_fault(vm) == VM_FAULT_NONE ? 0 : VM_last_fault(vm);
+            }
+            fclose(f);
+        }
+    }
 
     if (ret != 0) {
         glog_log(NULL, 0, 0, GLOG_FATAL, _("Couldn't run bytecode file: %s, errcode: %d"), current_filename, ret);

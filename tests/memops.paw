@@ -1,0 +1,48 @@
+func main() {
+    int a[5];
+    a[0] = 10;
+    a[1] = 20;
+    a[2] = 30;
+    a[3] = 40;
+    a[4] = 50;
+
+    int b[5];
+    b = a;
+    print(b[0]);
+    print(b[1]);
+    print(b[2]);
+    print(b[3]);
+    print(b[4]);
+
+    a[1] = 99;
+    print(b[1]);
+
+    char s[6];
+    s[0] = 'h';
+    s[1] = 'i';
+    s[2] = 0;
+    char t[6];
+    t = s;
+    print(t[0]);
+    print(t[1]);
+    print(t[2]);
+
+    int z[4];
+    print(z[0]);
+    print(z[3]);
+
+    fill();
+    print(ga[0]);
+    print(ga[1]);
+    print(ga[2]);
+}
+
+int ga[3];
+
+func fill() {
+    int ga2[3];
+    ga2[0] = 7;
+    ga2[1] = 8;
+    ga2[2] = 9;
+    ga = ga2;
+}

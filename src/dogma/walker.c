@@ -12,7 +12,6 @@
 #define NEED_FORMAT
 #include <common.h>
 
-#define FP R15
 #define WORD_SIZE 4
 #define GLOBAL_DATA_BASE 4
 
@@ -22,6 +21,7 @@ typedef struct {
     size_t start_pc; // trg for continue
     size_t break_jumps[128];
     size_t break_count;
+    int is_switch;
 } loop_context_t;
 
 static loop_context_t g_loop_stack[MAX_LOOP_DEPTH];
@@ -45,6 +45,7 @@ typedef struct {
 	size_t pc;
 	int param_count;
 	int frame_bytes;
+	size_t frame_adjust_pc;
 } function_entry_t;
 
 typedef struct {
@@ -70,7 +71,7 @@ static int function_param_count(nu_ast_node_t *fn) {
 static void add_function_entry(nu_ast_node_t *fn) {
     if (!fn || !fn->val.str || g_function_count >= MAX_FUNCTIONS) return;
     for (size_t i = 0; i < g_function_count; i++) if (strcmp(g_functions[i].name, fn->val.str) == 0) { g_functions[i].node = fn; return; }
-    g_functions[g_function_count++] = (function_entry_t){fn->val.str, fn, 0, function_param_count(fn), 0};
+    g_functions[g_function_count++] = (function_entry_t){fn->val.str, fn, 0, function_param_count(fn), 0, (size_t)-1};
 }
 
 static void add_call_patch(const char *name, size_t call_pc, size_t adjust_pc, int caller_index) {
@@ -78,14 +79,35 @@ static void add_call_patch(const char *name, size_t call_pc, size_t adjust_pc, i
     g_call_patches[g_call_patch_count++] = (call_patch_t){name, call_pc, adjust_pc, caller_index};
 }
 
+
+typedef struct {
+    const char *name;
+    size_t inst_pc;
+    int reg;
+} func_ref_patch_t;
+
+static func_ref_patch_t g_func_ref_patches[MAX_CALL_PATCHES];
+static size_t g_func_ref_patch_count = 0;
+
+static void add_func_ref_patch(const char *name, size_t inst_pc, int reg) {
+    if (g_func_ref_patch_count >= MAX_CALL_PATCHES) { fprintf(stderr, _("Error: too many function references in bytecode\n")); return; }
+    g_func_ref_patches[g_func_ref_patch_count++] = (func_ref_patch_t){name, inst_pc, reg};
+}
+
+static int find_function_entry(const char *name) {
+    if (!name) return -1;
+    for (size_t i = 0; i < g_function_count; i++) if (g_functions[i].name && strcmp(g_functions[i].name, name) == 0) return (int)i;
+    return -1;
+}
+
 static void collect_local_symbols(nu_ast_node_t *node) {
     if (!node || node->type == AST_FUNC_DECL) return;
-    if (node->type == AST_INT_DECL || node->type == AST_CHAR_DECL || node->type == AST_CONST_DECL) {
+    if (node->type == AST_INT_DECL || node->type == AST_CHAR_DECL || node->type == AST_CONST_DECL || node->type == AST_FLOAT_DECL) {
         nu_ast_node_t *var = node->first_child;
         if (var && var->val.str && (var->type == AST_VAR_DECL || var->type == AST_IDENT)) {
             symb *existing = symtab_lookup(SymTable, var->val.str);
             if (!existing || existing->scope != SCOPE_LOCAL) {
-                var_type_t type = node->type == AST_CHAR_DECL ? VAR_CHAR : VAR_INT;
+                var_type_t type = node->type == AST_CHAR_DECL ? VAR_CHAR : (node->type == AST_FLOAT_DECL ? VAR_FLOAT : VAR_INT);
                 symb *sym = symtab_add(SymTable, var->val.str, type);
                 if (sym) {
                     sym->scope = SCOPE_LOCAL;
@@ -102,10 +124,10 @@ static void rebuild_global_symbols(nu_ast_node_t *root) {
     if (!SymTable) return;
     SymTable->head = NULL;
     for (nu_ast_node_t *n = root ? root->first_child : NULL; n; n = n->next_sibling) {
-        if (n->type == AST_INT_DECL || n->type == AST_CHAR_DECL || n->type == AST_CONST_DECL) {
+        if (n->type == AST_INT_DECL || n->type == AST_CHAR_DECL || n->type == AST_CONST_DECL || n->type == AST_FLOAT_DECL) {
             nu_ast_node_t *var = n->first_child;
             if (!var || !var->val.str) continue;
-            symb *sym = symtab_add(SymTable, var->val.str, n->type == AST_CHAR_DECL ? VAR_CHAR : VAR_INT);
+            symb *sym = symtab_add(SymTable, var->val.str, n->type == AST_CHAR_DECL ? VAR_CHAR : (n->type == AST_FLOAT_DECL ? VAR_FLOAT : VAR_INT));
             if (!sym) continue;
             sym->scope = SCOPE_GLOBAL;
             sym->is_const = n->type == AST_CONST_DECL;
@@ -118,7 +140,9 @@ static void rebuild_global_symbols(nu_ast_node_t *root) {
 }
 
 static void emit_function_return(void) {
-    emit(EMIT_LOAD_MEM(FP, FP, 0));
+
+    emit(EMIT_POPM((1u << R1) | (1u << R2) | (1u << R13) | (1u << R14)));
+
     emit(EMIT_RET());
 }
 
@@ -330,6 +354,12 @@ static int get_node_value(nu_ast_node_t *node) {
     }
 }
 
+static int const_is_float(const char *s) {
+    if (!s || s[0] < '0' || s[0] > '9') return 0;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) return 0;
+    return strchr(s, '.') || strchr(s, 'e') || strchr(s, 'E');
+}
+
 static var_type_t expr_var_type(nu_ast_node_t *node) {
     if (!node) return VAR_UNKNOWN;
 
@@ -338,6 +368,7 @@ static var_type_t expr_var_type(nu_ast_node_t *node) {
             if (!node->val.str) return VAR_UNKNOWN;
             if (node->val.str[0] == '\'') return VAR_CHAR;
             if (node->val.str[0] == '"') return VAR_STRING;
+            if (const_is_float(node->val.str)) return VAR_FLOAT;
             return VAR_INT;
 
         case AST_IDENT: {
@@ -352,17 +383,71 @@ static var_type_t expr_var_type(nu_ast_node_t *node) {
             if (node->val.str) {
                 if (strcmp(node->val.str, "char") == 0) return VAR_CHAR;
                 if (strcmp(node->val.str, "int") == 0) return VAR_INT;
+                if (strcmp(node->val.str, "float") == 0) return VAR_FLOAT;
             }
 
             return expr_var_type(node->first_child);
 
+        case AST_FUNC_CALL: {
+
+            if (node->val.str && g_root_node) {
+                for (nu_ast_node_t *fn = g_root_node->first_child; fn; fn = fn->next_sibling) {
+                    if (fn->type != AST_FUNC_DECL || !fn->val.str || strcmp(fn->val.str, node->val.str) != 0) continue;
+                    for (nu_ast_node_t *c = fn->first_child; c; c = c->next_sibling) {
+                        if (c->type != AST_FUNC_RETURN_TYPE) continue;
+                        for (nu_ast_node_t *t = c->first_child; t; t = t->next_sibling) {
+                            if (t->type == AST_TYPE_SPEC && t->val.str) {
+                                if (strcmp(t->val.str, "float") == 0) return VAR_FLOAT;
+                                if (strcmp(t->val.str, "char") == 0) return VAR_CHAR;
+                                if (strcmp(t->val.str, "int") == 0) return VAR_INT;
+                            }
+                        }
+                    }
+                }
+            }
+            return VAR_INT;
+        }
+
         default:
+
+            for (nu_ast_node_t *c = node->first_child; c; c = c->next_sibling) {
+                if (expr_var_type(c) == VAR_FLOAT) return VAR_FLOAT;
+            }
             if (node->first_child) {
                 return expr_var_type(node->first_child);
             }
 
             return VAR_UNKNOWN;
     }
+}
+
+static void emit_convert(int reg, var_type_t from, var_type_t to) {
+    if (from == to) return;
+#ifndef NOSRY_NO_FLOAT
+    if (to == VAR_FLOAT && from != VAR_FLOAT && from != VAR_UNKNOWN && from != VAR_STRING) {
+        emit(EMIT_I2F(reg, reg));
+    } else if (from == VAR_FLOAT && to != VAR_FLOAT && to != VAR_UNKNOWN) {
+        emit(EMIT_F2I(reg, reg));
+    }
+#endif
+}
+
+
+static var_type_t current_func_ret_type(void) {
+    if (g_current_function < 0 || (size_t)g_current_function >= g_function_count) return VAR_UNKNOWN;
+    nu_ast_node_t *fn = g_functions[g_current_function].node;
+    for (nu_ast_node_t *c = fn ? fn->first_child : NULL; c; c = c->next_sibling) {
+        if (c->type == AST_FUNC_RETURN_TYPE) {
+            for (nu_ast_node_t *t = c->first_child; t; t = t->next_sibling) {
+                if (t->type == AST_TYPE_SPEC && t->val.str) {
+                    if (strcmp(t->val.str, "float") == 0) return VAR_FLOAT;
+                    if (strcmp(t->val.str, "char") == 0) return VAR_CHAR;
+                    if (strcmp(t->val.str, "int") == 0) return VAR_INT;
+                }
+            }
+        }
+    }
+    return VAR_UNKNOWN;
 }
 
 const char *ffi_library_for_alias(const char *alias) {
@@ -538,18 +623,19 @@ static void emit_array_address(nu_ast_node_t *node, symb *sym, int target_reg, i
         emit(EMIT_SHL(index_reg, index_reg, 2));
     }
 
-    emit(EMIT_MOV(target_reg, FP));
-
     int base_offset;
 
     if (sym->scope == SCOPE_GLOBAL) {
+
+        emit(EMIT_LOAD(target_reg, RAM_SIZE - 4));
         base_offset = global_fp_offset(sym->location);
     } else {
+        emit(EMIT_GETFP(target_reg));
         base_offset = sym->location;
     }
 
     if (base_offset != 0) {
-        emit(EMIT_ADDI(target_reg, target_reg, base_offset));
+        emit(EMIT_LEA(target_reg, target_reg, base_offset));
     }
 
     emit(EMIT_ADD(target_reg, target_reg, index_reg));
@@ -563,17 +649,25 @@ static void emit_array_store(symb *sym, int value_reg, int address_reg) {
     }
 }
 
-static void emit_array_store_at(symb *sym, int value_reg, int base_reg, int offset) {
-    if (sym->elem_size == 1) {
-        emit(EMIT_STOREB_MEM(value_reg, base_reg, offset));
+
+static void emit_array_base(symb *sym, int reg) {
+    if (sym->scope == SCOPE_GLOBAL) {
+        emit(EMIT_LOAD(reg, RAM_SIZE - 4));
+        emit(EMIT_LEA(reg, reg, global_fp_offset(sym->location)));
     } else {
-        emit(EMIT_STORE_MEM(value_reg, base_reg, offset));
+        emit(EMIT_GETFP(reg));
+        if (sym->location != 0) {
+            emit(EMIT_LEA(reg, reg, sym->location));
+        }
     }
 }
 
-static void emit_array_zero(symb *sym, int base_reg, int offset) {
+static void emit_array_memset(symb *sym, int addr_reg) {
+    size_t total = sym->array_size * (sym->elem_size ? sym->elem_size : 4);
+    if (total == 0) return;
+    emit_array_base(sym, addr_reg);
     emit(EMIT_LOAD(R1, 0));
-    emit_array_store_at(sym, R1, base_reg, offset);
+    emit(EMIT_MEMSET(addr_reg, R1, (int)total));
 }
 
 static nu_ast_node_t *array_size_node(nu_ast_node_t *decl) {
@@ -641,10 +735,7 @@ static int compile_array_decl(nu_ast_node_t *node, symb *sym) {
 
         sym->scope = SCOPE_LOCAL;
 
-        for (size_t i = 0; i < array_size; i++) {
-            int offset = sym->location + (int)(i * sym->elem_size);
-            emit_array_zero(sym, FP, offset);
-        }
+        emit_array_memset(sym, R2);
 
         nu_ast_node_t *init = array_init_first_node(node);
         size_t index = 0;
@@ -653,12 +744,12 @@ static int compile_array_decl(nu_ast_node_t *node, symb *sym) {
             compile_expr(init, R1);
             emit(EMIT_PUSH(R1));
 
-            emit(EMIT_MOV(R2, FP));
+            emit(EMIT_GETFP(R2));
 
             int offset = sym->location + (int)(index * sym->elem_size);
 
             if (offset != 0) {
-                emit(EMIT_ADDI(R2, R2, offset));
+                emit(EMIT_LEA(R2, R2, offset));
             }
 
             emit(EMIT_POP(R1));
@@ -684,12 +775,7 @@ static int compile_array_decl(nu_ast_node_t *node, symb *sym) {
         sym->storage_allocated = 1;
     }
 
-    for (size_t i = 0; i < array_size; i++) {
-        int offset = global_fp_offset(sym->location) +
-                     (int)(i * sym->elem_size);
-
-        emit_array_zero(sym, FP, offset);
-    }
+    emit_array_memset(sym, R2);
 
     nu_ast_node_t *init = array_init_first_node(node);
     size_t index = 0;
@@ -698,13 +784,13 @@ static int compile_array_decl(nu_ast_node_t *node, symb *sym) {
         compile_expr(init, R1);
         emit(EMIT_PUSH(R1));
 
-        emit(EMIT_MOV(R2, FP));
+        emit(EMIT_LOAD(R2, RAM_SIZE - 4));
 
         int offset = global_fp_offset(sym->location) +
                      (int)(index * sym->elem_size);
 
         if (offset != 0) {
-            emit(EMIT_ADDI(R2, R2, offset));
+            emit(EMIT_LEA(R2, R2, offset));
         }
 
         emit(EMIT_POP(R1));
@@ -773,11 +859,32 @@ static int compile_assignment_node(nu_ast_node_t *node, int target_reg) {
     fprintf(stderr, _("DEBUG: Param '%s' is_array=%d\n"), var_name, sym->is_array);
 
     if (sym->is_array) {
-        fprintf(
-            stderr,
-            _("Error: array '%s' requires an index\n"),
-            var_name
-        );
+
+        symb *src_sym = NULL;
+        if (val_node->type == AST_IDENT && val_node->val.str) {
+            src_sym = symtab_lookup(SymTable, val_node->val.str);
+        }
+        if (!src_sym || !src_sym->is_array) {
+            fprintf(
+                stderr,
+                _("Error: array '%s' requires an index\n"),
+                var_name
+            );
+            return target_reg;
+        }
+        if (sym->is_const) {
+            fprintf(stderr, _("Error: cannot assign to constant array '%s'\n"), sym->name);
+            return target_reg;
+        }
+        emit_array_base(sym, R2);
+        emit_array_base(src_sym, R3);
+        size_t dst_bytes = sym->array_size * (sym->elem_size ? sym->elem_size : 4);
+        size_t src_bytes = src_sym->array_size * (src_sym->elem_size ? src_sym->elem_size : 4);
+        size_t len = dst_bytes < src_bytes ? dst_bytes : src_bytes;
+        if (len > 0) {
+            emit(EMIT_MEMCPY(R2, R3, (int)len));
+        }
+        emit(EMIT_LOAD_MEM(target_reg, R2, 0));
         return target_reg;
     }
 
@@ -787,6 +894,7 @@ static int compile_assignment_node(nu_ast_node_t *node, int target_reg) {
     }
 
     compile_expr(val_node, target_reg);
+    emit_convert(target_reg, expr_var_type(val_node), sym->type);
 
     if (sym->scope == SCOPE_GLOBAL) {
         if (!sym->storage_allocated) {
@@ -799,15 +907,17 @@ static int compile_assignment_node(nu_ast_node_t *node, int target_reg) {
             sym->storage_allocated = 1;
         }
 
+        int base_reg = (target_reg == R14) ? R13 : R14;
+        emit(EMIT_LOAD(base_reg, RAM_SIZE - 4));
         emit(
             EMIT_STORE_MEM(
                 target_reg,
-                FP,
+                base_reg,
                 global_fp_offset(sym->location)
             )
         );
     } else {
-        emit(EMIT_STORE_MEM(target_reg, FP, sym->location));
+        emit(EMIT_STF(target_reg, sym->location));
     }
 
     return target_reg;
@@ -818,6 +928,15 @@ int compile_expr(nu_ast_node_t *node, int target_reg) {
 
     switch (node->type) {
         case AST_CONST: {
+#ifndef NOSRY_NO_FLOAT
+            if (node->val.str && const_is_float(node->val.str)) {
+                float fv = strtof(node->val.str, NULL);
+                int bits;
+                memcpy(&bits, &fv, sizeof(bits));
+                emit(EMIT_LOAD(target_reg, bits));
+                return target_reg;
+            }
+#endif
             int val = get_node_value(node);
 
             emit(EMIT_LOAD(target_reg, val));
@@ -826,6 +945,14 @@ int compile_expr(nu_ast_node_t *node, int target_reg) {
 
         case AST_IDENT: {
             symb *sym = symtab_lookup(SymTable, node->val.str);
+
+            if (!sym && find_function_entry(node->val.str) >= 0) {
+
+                size_t ref_pc = code_buf->count;
+                emit(EMIT_LOAD(target_reg, 0));
+                add_func_ref_patch(node->val.str, ref_pc, target_reg);
+                return target_reg;
+            }
 
             if (!sym) {
                 fprintf(
@@ -861,15 +988,16 @@ int compile_expr(nu_ast_node_t *node, int target_reg) {
                     sym->storage_allocated = 1;
                 }
 
+                emit(EMIT_LOAD(R14, RAM_SIZE - 4));
                 emit(
                     EMIT_LOAD_MEM(
                         target_reg,
-                        FP,
+                        R14,
                         global_fp_offset(sym->location)
                     )
                 );
             } else {
-                emit(EMIT_LOAD_MEM(target_reg, FP, sym->location));
+                emit(EMIT_LDF(target_reg, sym->location));
             }
 
             return target_reg;
@@ -905,6 +1033,15 @@ int compile_expr(nu_ast_node_t *node, int target_reg) {
             if (operand) {
                 int scratch = (target_reg == R1) ? R2 : R1;
 
+#ifndef NOSRY_NO_FLOAT
+                if (expr_var_type(operand) == VAR_FLOAT) {
+
+                    compile_expr(operand, target_reg);
+                    emit(EMIT_LOAD(scratch, INT32_MIN));
+                    emit(EMIT_BXOR(target_reg, target_reg, scratch));
+                    return target_reg;
+                }
+#endif
                 compile_expr(operand, scratch);
                 emit(EMIT_LOAD(target_reg, 0));
                 emit(EMIT_SUB(target_reg, target_reg, scratch));
@@ -952,9 +1089,13 @@ int compile_expr(nu_ast_node_t *node, int target_reg) {
             if (operand) {
                 compile_expr(operand, target_reg);
 
-                if (node->val.str &&
-                    strcmp(node->val.str, "char") == 0) {
+                var_type_t to = expr_var_type(node);
+                var_type_t from = expr_var_type(operand);
+
+                if (node->val.str && strcmp(node->val.str, "char") == 0) {
                     emit(EMIT_BAND(target_reg, target_reg, R14));
+                } else {
+                    emit_convert(target_reg, from, to);
                 }
             }
 
@@ -980,33 +1121,68 @@ int compile_expr(nu_ast_node_t *node, int target_reg) {
                 return target_reg;
             }
 
+            var_type_t left_type = expr_var_type(left);
+            var_type_t right_type = expr_var_type(right);
+#ifndef NOSRY_NO_FLOAT
+            int float_op = left_type == VAR_FLOAT || right_type == VAR_FLOAT;
+#else
+            int float_op = 0;
+#endif
+
             compile_expr(left, target_reg);
+            if (float_op) emit_convert(target_reg, left_type, VAR_FLOAT);
 
             int right_reg = (target_reg == R1) ? R2 : R1;
 
             emit(EMIT_PUSH(target_reg));
             compile_expr(right, right_reg);
             emit(EMIT_POP(target_reg));
+            if (float_op) emit_convert(right_reg, right_type, VAR_FLOAT);
 
             switch (node->type) {
                 case AST_ADD:
+#ifndef NOSRY_NO_FLOAT
+                    if (float_op) { emit(EMIT_FADD(target_reg, right_reg)); }
+                    else
+#endif
                     emit(EMIT_ADD(target_reg, target_reg, right_reg));
                     break;
 
                 case AST_SUB:
+#ifndef NOSRY_NO_FLOAT
+                    if (float_op) { emit(EMIT_FSUB(target_reg, right_reg)); }
+                    else
+#endif
                     emit(EMIT_SUB(target_reg, target_reg, right_reg));
                     break;
 
                 case AST_MUL:
+#ifndef NOSRY_NO_FLOAT
+                    if (float_op) { emit(EMIT_FMUL(target_reg, right_reg)); }
+                    else
+#endif
                     emit(EMIT_MUL(target_reg, target_reg, right_reg));
                     break;
 
                 case AST_DIV:
-                    emit(EMIT_DIV(target_reg, target_reg, right_reg));
+
+#ifndef NOSRY_NO_FLOAT
+                    if (float_op) { emit(EMIT_FDIV(target_reg, right_reg)); }
+                    else
+#endif
+                    emit(EMIT_SDIV(target_reg, right_reg));
                     break;
 
                 case AST_MOD:
-                    emit(EMIT_MOD(target_reg, target_reg, right_reg));
+#ifndef NOSRY_NO_FLOAT
+                    if (float_op) {
+                        emit(EMIT_F2I(target_reg, target_reg));
+                        emit(EMIT_F2I(right_reg, right_reg));
+                        emit(EMIT_SMOD(target_reg, right_reg));
+                        emit(EMIT_I2F(target_reg, target_reg));
+                    } else
+#endif
+                    emit(EMIT_SMOD(target_reg, right_reg));
                     break;
 
                 case AST_BAND:
@@ -1025,9 +1201,23 @@ int compile_expr(nu_ast_node_t *node, int target_reg) {
                     emit(EMIT_SHLR(target_reg, right_reg));
                     break;
 
-                case AST_SHR:
-                    emit(EMIT_SHRR(target_reg, right_reg));
+                case AST_SHR: {
+
+                    int imm = (right->type == AST_CONST) ? get_node_value(right) : -1;
+                    if (imm >= 0 && imm < 32) {
+                        emit(EMIT_SAR(target_reg, imm));
+                    } else {
+                        int sign_reg = R3, mask_reg = R4;
+                        emit(EMIT_MOV(sign_reg, target_reg));
+                        emit(EMIT_SHR(sign_reg, sign_reg, 31));
+                        emit(EMIT_LOAD(mask_reg, 0));
+                        emit(EMIT_SUB(mask_reg, mask_reg, sign_reg));
+                        emit(EMIT_SHLR(mask_reg, right_reg));
+                        emit(EMIT_SHRR(target_reg, right_reg));
+                        emit(EMIT_BOR(target_reg, target_reg, mask_reg));
+                    }
                     break;
+                }
 
                 default:
                     break;
@@ -1049,12 +1239,26 @@ int compile_expr(nu_ast_node_t *node, int target_reg) {
 
             int right_reg = (target_reg == R1) ? R2 : R1;
 
+            var_type_t left_type = expr_var_type(left);
+            var_type_t right_type = expr_var_type(right);
+#ifndef NOSRY_NO_FLOAT
+            int float_cmp = left_type == VAR_FLOAT || right_type == VAR_FLOAT;
+#else
+            int float_cmp = 0;
+#endif
+
             compile_expr(left, target_reg);
+            if (float_cmp) emit_convert(target_reg, left_type, VAR_FLOAT);
 
             emit(EMIT_PUSH(target_reg));
             compile_expr(right, right_reg);
             emit(EMIT_POP(target_reg));
+            if (float_cmp) emit_convert(right_reg, right_type, VAR_FLOAT);
 
+#ifndef NOSRY_NO_FLOAT
+            if (float_cmp) emit(EMIT_FCMP(target_reg, right_reg));
+            else
+#endif
             emit(EMIT_CMP(target_reg, right_reg));
 
             size_t cond_branch_idx = code_buf->count;
@@ -1105,8 +1309,26 @@ int compile_expr(nu_ast_node_t *node, int target_reg) {
             nu_ast_node_t *target_fn = NULL;
             for (nu_ast_node_t *child = g_root_node->first_child; child; child = child->next_sibling) if (child->type == AST_FUNC_DECL && child->val.str && node->val.str && strcmp(child->val.str, node->val.str) == 0) { target_fn = child; break; }
             if (!target_fn) {
-                fprintf(stderr, _("Runtime Error: Undefined function '%s'\n"), node->val.str ? node->val.str : "?");
-                emit(EMIT_LOAD(target_reg, 0));
+
+                symb *ptrsym = symtab_lookup(SymTable, node->val.str);
+                if (!ptrsym || ptrsym->is_array) {
+                    fprintf(stderr, _("Runtime Error: Undefined function '%s'\n"), node->val.str ? node->val.str : "?");
+                    emit(EMIT_LOAD(target_reg, 0));
+                    return target_reg;
+                }
+                for (nu_ast_node_t *arg = node->first_child; arg; arg = arg->next_sibling) { compile_expr(arg, R1); emit(EMIT_PUSH(R1)); }
+                if (ptrsym->scope == SCOPE_GLOBAL) {
+                    if (!ptrsym->storage_allocated) {
+                        ptrsym->location = alloc_global_storage(4);
+                        ptrsym->storage_allocated = ptrsym->location >= 0;
+                    }
+                    emit(EMIT_LOAD(R14, RAM_SIZE - 4));
+                    emit(EMIT_LOAD_MEM(R2, R14, global_fp_offset(ptrsym->location)));
+                } else {
+                    emit(EMIT_LDF(R2, ptrsym->location));
+                }
+                emit(EMIT_CALL_REG(R2));
+                if (target_reg != R0) emit(EMIT_MOV(target_reg, R0));
                 return target_reg;
             }
             int expected = function_param_count(target_fn);
@@ -1118,12 +1340,10 @@ int compile_expr(nu_ast_node_t *node, int target_reg) {
                 return target_reg;
             }
             for (nu_ast_node_t *arg = node->first_child; arg; arg = arg->next_sibling) { compile_expr(arg, R1); emit(EMIT_PUSH(R1)); }
-            emit(EMIT_PUSH(FP));
-            size_t adjust_pc = code_buf->count;
-            emit(EMIT_ADDI(FP, FP, 0));
+
             size_t call_pc = code_buf->count;
             emit(EMIT_CALL(0));
-            add_call_patch(node->val.str, call_pc, adjust_pc, g_current_function);
+            add_call_patch(node->val.str, call_pc, call_pc, g_current_function);
             if (target_reg != R0) emit(EMIT_MOV(target_reg, R0));
             return target_reg;
         }
@@ -1309,6 +1529,7 @@ void compile_node(nu_ast_node_t *node) {
                 for (nu_ast_node_t *pc = param->first_child; pc; pc = pc->next_sibling) {
                     if (pc->type == AST_PARAM_NAME) name = pc->val.str;
                     if (pc->type == AST_TYPE_SPEC && pc->val.str && strcmp(pc->val.str, "char") == 0) type = VAR_CHAR;
+                    if (pc->type == AST_TYPE_SPEC && pc->val.str && strcmp(pc->val.str, "float") == 0) type = VAR_FLOAT;
                 }
                 if (!name) continue;
                 symb *sym = symtab_add(SymTable, name, type);
@@ -1319,13 +1540,22 @@ void compile_node(nu_ast_node_t *node) {
                 param_symbols[param_count++] = sym;
             }
             collect_local_symbols(block);
-            emit(EMIT_POP(R14));
-            emit(EMIT_STORE_MEM(R14, FP, 0));
-            for (int i = param_count - 1; i >= 0; i--) { emit(EMIT_POP(R1)); emit(EMIT_STORE_MEM(R1, FP, param_symbols[i]->location)); }
+
+            emit(EMIT_GETFP(R14));
+            g_functions[fn_index].frame_adjust_pc = code_buf->count;
+            emit(EMIT_ADDI(R14, R14, 0));
+            emit(EMIT_SETFP(R14));
+
+            for (int i = param_count - 1; i >= 0; i--) { emit(EMIT_POP(R1)); emit(EMIT_STF(R1, param_symbols[i]->location)); }
+
+            emit(EMIT_PUSHM((1u << R1) | (1u << R2) | (1u << R13) | (1u << R14)));
             if (block) compile_node(block);
             emit_function_return();
             g_functions[fn_index].param_count = param_count;
             g_functions[fn_index].frame_bytes = current_frame_bytes;
+            if (g_functions[fn_index].frame_adjust_pc != (size_t)-1) {
+                code_buf->instructions[g_functions[fn_index].frame_adjust_pc] = EMIT_ADDI(R14, R14, -(current_frame_bytes + 4));
+            }
             if (SymTable) SymTable->head = scope_head;
             current_frame_bytes = prev_frame_bytes;
             in_function = prev_in_func;
@@ -1338,7 +1568,7 @@ void compile_node(nu_ast_node_t *node) {
             compile_expr(node, R0);
             break;
 
-	case AST_IF_STMT: {
+        case AST_IF_STMT: {
             nu_ast_node_t *cond = node->first_child;
             nu_ast_node_t *then_branch = cond ? cond->next_sibling : NULL;
             nu_ast_node_t *else_branch = then_branch ? then_branch->next_sibling : NULL;
@@ -1382,7 +1612,14 @@ void compile_node(nu_ast_node_t *node) {
                 break;
             }
 
-            loop_context_t *ctx = &g_loop_stack[g_loop_depth - 1];
+            loop_context_t *ctx = NULL;
+            for (int i = g_loop_depth - 1; i >= 0; i--) {
+                if (!g_loop_stack[i].is_switch) { ctx = &g_loop_stack[i]; break; }
+            }
+            if (!ctx) {
+                fprintf(stderr, _("Error: 'continue' outside of a loop!\n"));
+                break;
+            }
 
             emit(EMIT_JMP(ctx->start_pc));
             break;
@@ -1402,6 +1639,142 @@ void compile_node(nu_ast_node_t *node) {
             } else {
                 // TODO: handle max break stmt cap per loop if exceed
             }
+            break;
+        }
+
+	case AST_SWITCH_STMT: {
+
+            nu_ast_node_t *expr = node->first_child;
+            if (!expr) break;
+
+            enum { MAX_SWITCH_CASES = 256, MAX_JUMP_TABLE = 1024 };
+            nu_ast_node_t *case_nodes[MAX_SWITCH_CASES];
+            int case_values[MAX_SWITCH_CASES];
+            int case_is_default[MAX_SWITCH_CASES];
+            int case_count = 0;
+            int default_index = -1;
+            int dense = 1;
+            int max_value = -1;
+
+            for (nu_ast_node_t *c = expr->next_sibling; c && case_count < MAX_SWITCH_CASES; c = c->next_sibling) {
+                if (c->type != AST_CASE_STMT) continue;
+                case_nodes[case_count] = c;
+                case_is_default[case_count] = (c->first_child && c->first_child->type == AST_CONST && c->first_child->val.str && strcmp(c->first_child->val.str, "default") == 0);
+                case_values[case_count] = 0;
+                if (case_is_default[case_count]) {
+                    default_index = case_count;
+                } else if (c->first_child) {
+                    case_values[case_count] = get_node_value(c->first_child);
+                    if (case_values[case_count] < 0 || case_values[case_count] >= MAX_JUMP_TABLE) dense = 0;
+                    if (case_values[case_count] > max_value) max_value = case_values[case_count];
+                } else {
+                    dense = 0;
+                }
+                case_count++;
+            }
+            if (case_count == 0) dense = 0;
+
+            int table_addr = -1;
+            int table_size = max_value + 1;
+            if (dense) {
+                table_addr = alloc_global_storage((size_t)table_size * 4);
+                if (table_addr < 0) dense = 0;
+            }
+
+            if (g_loop_depth >= MAX_LOOP_DEPTH) {
+                fprintf(stderr, _("Error: Exceeded maximum nesting depth!\n"));
+                break;
+            }
+            loop_context_t *ctx = &g_loop_stack[g_loop_depth++];
+            ctx->start_pc = 0;
+            ctx->break_count = 0;
+            ctx->is_switch = 1;
+
+            size_t bounds_jumps[3];
+            int bounds_count = 0;
+            size_t slot_mov_pcs[MAX_JUMP_TABLE];
+            int slot_filled[MAX_JUMP_TABLE];
+            size_t case_jz[MAX_SWITCH_CASES];
+            size_t default_jmp = (size_t)-1;
+            for (int i = 0; i < MAX_JUMP_TABLE; i++) { slot_mov_pcs[i] = (size_t)-1; slot_filled[i] = 0; }
+            for (int i = 0; i < MAX_SWITCH_CASES; i++) case_jz[i] = (size_t)-1;
+
+            compile_expr(expr, R2);
+
+            if (dense) {
+                emit(EMIT_CMPI(R2, 0));
+                bounds_jumps[bounds_count++] = code_buf->count;
+                emit(EMIT_JLT(0));
+                emit(EMIT_CMPI(R2, table_size));
+                bounds_jumps[bounds_count++] = code_buf->count;
+                emit(EMIT_JGT(0));
+                bounds_jumps[bounds_count++] = code_buf->count;
+                emit(EMIT_JZ(0));
+
+                emit(EMIT_LOAD(R14, table_addr));
+                for (int i = 0; i < table_size; i++) {
+                    slot_mov_pcs[i] = code_buf->count;
+                    emit(EMIT_LOAD(R1, 0));
+                    emit(EMIT_STORE_MEM(R1, R14, i * 4));
+                }
+
+                emit(EMIT_SHL(R2, R2, 2));
+                emit(EMIT_ADD(R14, R14, R2));
+                emit(EMIT_LOAD_MEM(R3, R14, 0));
+                emit(EMIT_JMP_REG(R3));
+            } else {
+                for (int i = 0; i < case_count; i++) {
+                    if (case_is_default[i]) continue;
+                    emit(EMIT_CMPI(R2, case_values[i]));
+                    case_jz[i] = code_buf->count;
+                    emit(EMIT_JZ(0));
+                }
+                default_jmp = code_buf->count;
+                emit(EMIT_JMP(0));
+            }
+
+            size_t default_pc = (size_t)-1;
+            for (int i = 0; i < case_count; i++) {
+                size_t case_pc = code_buf->count;
+                if (case_is_default[i]) {
+                    default_pc = case_pc;
+                } else if (dense) {
+                    int v = case_values[i];
+                    if (slot_filled[v]) {
+                        fprintf(stderr, _("Error: duplicate case value in switch!\n"));
+                    } else {
+                        code_buf->instructions[slot_mov_pcs[v]] = EMIT_LOAD(R1, (int)case_pc);
+                        slot_filled[v] = 1;
+                    }
+                } else {
+                    code_buf->instructions[case_jz[i]] = EMIT_JZ(case_pc);
+                }
+
+                nu_ast_node_t *stmt = case_nodes[i]->first_child;
+                if (stmt) stmt = stmt->next_sibling;
+                for (; stmt; stmt = stmt->next_sibling) compile_node(stmt);
+            }
+
+            size_t end_pc = code_buf->count;
+            size_t fallback_pc = default_pc != (size_t)-1 ? default_pc : end_pc;
+
+            if (dense) {
+                for (int i = 0; i < bounds_count; i++) {
+                    Instruction *inst = &code_buf->instructions[bounds_jumps[i]];
+                    *inst = (inst->opcode == OP_JLT) ? EMIT_JLT((int)fallback_pc) : (inst->opcode == OP_JZ) ? EMIT_JZ((int)fallback_pc) : EMIT_JGT((int)fallback_pc);
+                }
+
+                for (int i = 0; i < table_size; i++) {
+                    if (!slot_filled[i]) code_buf->instructions[slot_mov_pcs[i]] = EMIT_LOAD(R1, (int)fallback_pc);
+                }
+            }
+            if (default_jmp != (size_t)-1) code_buf->instructions[default_jmp] = EMIT_JMP((int)fallback_pc);
+
+            for (size_t i = 0; i < ctx->break_count; i++) {
+                code_buf->instructions[ctx->break_jumps[i]] = EMIT_JMP(end_pc);
+            }
+            g_loop_depth--;
+
             break;
         }
 
@@ -1429,6 +1802,7 @@ void compile_node(nu_ast_node_t *node) {
             loop_context_t *ctx = &g_loop_stack[g_loop_depth++];
             ctx->start_pc = start_pc;
             ctx->break_count = 0;
+            ctx->is_switch = 0;
 
             if (body) {
                 compile_node(body);
@@ -1552,6 +1926,8 @@ void compile_node(nu_ast_node_t *node) {
 
             if (expr_var_type(expr) == VAR_CHAR) {
                 fmt_str = "%c\n";
+            } else if (expr_var_type(expr) == VAR_FLOAT) {
+                fmt_str = "%f\n";
             }
 
             int fmt_id = vm_register_format(fmt_str);
@@ -1564,6 +1940,7 @@ void compile_node(nu_ast_node_t *node) {
 
         case AST_CONST_DECL:
         case AST_CHAR_DECL:
+        case AST_FLOAT_DECL:
         case AST_INT_DECL: {
             nu_ast_node_t *var_node = node->first_child;
             nu_ast_node_t *val_node = var_node
@@ -1581,7 +1958,7 @@ void compile_node(nu_ast_node_t *node) {
                 var_type_t type =
                     node->type == AST_CHAR_DECL
                         ? VAR_CHAR
-                        : VAR_INT;
+                        : (node->type == AST_FLOAT_DECL ? VAR_FLOAT : VAR_INT);
 
                 sym = symtab_add(SymTable, var_name, type);
 
@@ -1612,10 +1989,11 @@ void compile_node(nu_ast_node_t *node) {
 
                 if (val_node) {
                     compile_expr(val_node, R1);
-                    emit(EMIT_STORE_MEM(R1, FP, sym->location));
+                    emit_convert(R1, expr_var_type(val_node), sym->type);
+                    emit(EMIT_STF(R1, sym->location));
                 } else {
                     emit(EMIT_LOAD(R1, 0));
-                    emit(EMIT_STORE_MEM(R1, FP, sym->location));
+                    emit(EMIT_STF(R1, sym->location));
                 }
             } else {
                 sym->scope = SCOPE_GLOBAL;
@@ -1634,11 +2012,13 @@ void compile_node(nu_ast_node_t *node) {
                     sym->val = get_node_value(val_node);
 
                     compile_expr(val_node, R1);
+                    emit_convert(R1, expr_var_type(val_node), sym->type);
 
+                    emit(EMIT_LOAD(R2, RAM_SIZE - 4));
                     emit(
                         EMIT_STORE_MEM(
                             R1,
-                            FP,
+                            R2,
                             global_fp_offset(sym->location)
                         )
                     );
@@ -1646,11 +2026,12 @@ void compile_node(nu_ast_node_t *node) {
                     sym->val = 0;
 
                     emit(EMIT_LOAD(R1, 0));
+                    emit(EMIT_LOAD(R2, RAM_SIZE - 4));
 
                     emit(
                         EMIT_STORE_MEM(
                             R1,
-                            FP,
+                            R2,
                             global_fp_offset(sym->location)
                         )
                     );
@@ -1670,7 +2051,10 @@ void compile_node(nu_ast_node_t *node) {
 
         case AST_RETURN_STMT: {
             nu_ast_node_t *val_node = node->first_child;
-            if (val_node) compile_expr(val_node, R0);
+            if (val_node) {
+                compile_expr(val_node, R0);
+                emit_convert(R0, expr_var_type(val_node), current_func_ret_type());
+            }
             if (in_function) emit_function_return();
             break;
         }
@@ -1689,9 +2073,30 @@ void compile_node(nu_ast_node_t *node) {
     }
 }
 
+
+static bool bytecode_add_exception(BytecodeBuffer *buf, vword try_start_pc, vword try_end_pc, vword catch_pc) {
+    if (!buf || try_start_pc >= try_end_pc || try_end_pc > buf->count || catch_pc >= buf->count) return false;
+    if (buf->exception_count >= MAX_EXCEPTION_TABLE_SIZE) return false;
+    if (buf->exception_count >= buf->exception_capacity) {
+        size_t new_capacity = buf->exception_capacity ? buf->exception_capacity * 2 : 8;
+        VMException *grown = nu_realloc(g_mm, buf->exceptions, new_capacity * sizeof(VMException));
+        if (!grown) return false;
+        buf->exceptions = grown;
+        buf->exception_capacity = new_capacity;
+    }
+    buf->exceptions[buf->exception_count++] = (VMException){ .try_start_pc = try_start_pc, .try_end_pc = try_end_pc, .catch_pc = catch_pc };
+    return true;
+}
+
 bool write_bytecode_file(const char *filename, const BytecodeBuffer *buf) {
     if (!buf || !filename) {
         return false;
+    }
+
+
+    if (buf->exception_count > MAX_EXCEPTION_TABLE_SIZE) return false;
+    for (size_t i = 0; i < buf->exception_count; i++) {
+        if (!buf->exceptions || buf->exceptions[i].try_start_pc >= buf->exceptions[i].try_end_pc || buf->exceptions[i].try_end_pc > buf->count || buf->exceptions[i].catch_pc >= buf->count) return false;
     }
 
     FILE *f = fopen(filename, "wb");
@@ -1728,6 +2133,20 @@ bool write_bytecode_file(const char *filename, const BytecodeBuffer *buf) {
 
     fwrite(buf->instructions, sizeof(Instruction), buf->count, f);
 
+
+    {
+        uint32_t section_magic = SEC_EXCEPTIONS;
+        uint32_t exc_count = (uint32_t)buf->exception_count;
+        if (fwrite(&section_magic, sizeof(uint32_t), 1, f) != 1 || fwrite(&exc_count, sizeof(uint32_t), 1, f) != 1) {
+            fclose(f);
+            return false;
+        }
+        if (exc_count && fwrite(buf->exceptions, sizeof(VMException), exc_count, f) != exc_count) {
+            fclose(f);
+            return false;
+        }
+    }
+
     fclose(f);
     return true;
 }
@@ -1741,22 +2160,22 @@ void dogma_ast2file(nu_ast_node_t *node, const char *out_filename) {
     global_data_offset = GLOBAL_DATA_BASE;
     g_function_count = 0;
     g_call_patch_count = 0;
+    g_func_ref_patch_count = 0;
     g_current_function = -1;
     rebuild_global_symbols(node);
     for (nu_ast_node_t *child = node->first_child; child; child = child->next_sibling) if (child->type == AST_FUNC_DECL) add_function_entry(child);
-    emit(EMIT_LOAD(FP, RAM_SIZE - 4));
-    for (nu_ast_node_t *child = node->first_child; child; child = child->next_sibling) if (child->type == AST_CONST_DECL || child->type == AST_INT_DECL || child->type == AST_CHAR_DECL) compile_node(child);
+    emit(EMIT_LOAD(R14, RAM_SIZE - 4));
+    emit(EMIT_SETFP(R14));
+    for (nu_ast_node_t *child = node->first_child; child; child = child->next_sibling) if (child->type == AST_CONST_DECL || child->type == AST_INT_DECL || child->type == AST_CHAR_DECL || child->type == AST_FLOAT_DECL) compile_node(child);
     int main_index = -1;
     for (size_t i = 0; i < g_function_count; i++) if (strcmp(g_functions[i].name, "main") == 0) { main_index = (int)i; break; }
     if (main_index >= 0) {
-        emit(EMIT_PUSH(FP));
-        emit(EMIT_ADDI(FP, FP, -4));
         size_t main_call_pc = code_buf->count;
         emit(EMIT_CALL(0));
-        add_call_patch("main", main_call_pc, main_call_pc - 1, -1);
+        add_call_patch("main", main_call_pc, main_call_pc, -1);
         emit(EMIT_HALT(R0));
     } else {
-        for (nu_ast_node_t *child = node->first_child; child; child = child->next_sibling) if (child->type != AST_FUNC_DECL && child->type != AST_CONST_DECL && child->type != AST_INT_DECL && child->type != AST_CHAR_DECL && child->type != AST_EXTERN_DECL) compile_node(child);
+        for (nu_ast_node_t *child = node->first_child; child; child = child->next_sibling) if (child->type != AST_FUNC_DECL && child->type != AST_CONST_DECL && child->type != AST_INT_DECL && child->type != AST_CHAR_DECL && child->type != AST_FLOAT_DECL && child->type != AST_EXTERN_DECL) compile_node(child);
         emit(EMIT_HALT(R0));
     }
     for (nu_ast_node_t *child = node->first_child; child; child = child->next_sibling) if (child->type == AST_FUNC_DECL) compile_node(child);
@@ -1766,11 +2185,16 @@ void dogma_ast2file(nu_ast_node_t *node, const char *out_filename) {
         for (size_t j = 0; j < g_function_count; j++) if (strcmp(g_functions[j].name, p->name) == 0) { target = (int)j; break; }
         if (target < 0) { fprintf(stderr, _("Error: unresolved function '%s'\n"), p->name); continue; }
         code_buf->instructions[p->call_pc] = EMIT_CALL(g_functions[target].pc);
-        int frame_bytes = p->caller_index >= 0 ? g_functions[p->caller_index].frame_bytes : 0;
-        code_buf->instructions[p->frame_adjust_pc] = EMIT_ADDI(FP, FP, -(frame_bytes + 4));
+    }
+    for (size_t i = 0; i < g_func_ref_patch_count; i++) {
+        func_ref_patch_t *p = &g_func_ref_patches[i];
+        int target = find_function_entry(p->name);
+        if (target < 0) { fprintf(stderr, _("Error: unresolved function '%s'\n"), p->name); continue; }
+        code_buf->instructions[p->inst_pc] = EMIT_LOAD(p->reg, (int)g_functions[target].pc);
     }
     if (code_buf && code_buf->count > 0) {
         write_bytecode_file(out_filename, code_buf);
+        nu_free(g_mm, code_buf->exceptions);
         nu_free(g_mm, code_buf->instructions);
         nu_free(g_mm, code_buf);
         code_buf = NULL;

@@ -33,7 +33,12 @@ enum TokenTypes {
     LEQ,
     GEQ,
     BREAK,
-    CONTINUE
+    CONTINUE,
+    FUNCPTR,
+    SWITCH,
+    CASE,
+    DEFAULT,
+    FLOAT
 };
 
 typedef enum {
@@ -41,7 +46,9 @@ typedef enum {
     VAR_INT,
     VAR_STRING,
     VAR_CHAR,
-    VAR_UNKNOWN
+    VAR_UNKNOWN,
+    VAR_FUNCPTR,
+    VAR_FLOAT
 } var_type_t;
 
 typedef enum {

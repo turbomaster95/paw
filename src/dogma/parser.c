@@ -36,6 +36,7 @@ static nu_ast_node_t *parse_primary(nu_ast_node_t *parent);
 static nu_ast_node_t *parse_postfix(void);
 static nu_ast_node_t *parse_identifier_expr(void);
 static void parse_statement(nu_ast_node_t *root);
+static int const_is_float(const char *s);
 
 const char *tokname(int token) {
     switch (token) {
@@ -56,6 +57,11 @@ const char *tokname(int token) {
         case WHILE: return _("WHILE");
         case BREAK: return _("BREAK");
         case CONTINUE: return _("CONTINUE");
+        case FUNCPTR: return _("FUNCPTR");
+        case SWITCH: return _("SWITCH");
+        case CASE: return _("CASE");
+        case DEFAULT: return _("DEFAULT");
+        case FLOAT: return _("FLOAT");
         default:
             if (token > 0 && token < 256) {
                 static char buf[2] = {0};
@@ -286,6 +292,7 @@ static var_type_t infer_node_type(nu_ast_node_t *node) {
     if (node->type == AST_CAST && node->val.str) {
         if (strcmp(node->val.str, "char") == 0) return VAR_CHAR;
         if (strcmp(node->val.str, "int") == 0) return VAR_INT;
+        if (strcmp(node->val.str, "float") == 0) return VAR_FLOAT;
     }
 
     if (node->type == AST_IDENT && node->val.str) {
@@ -303,7 +310,12 @@ static var_type_t infer_node_type(nu_ast_node_t *node) {
     if (node->type == AST_CONST && node->val.str) {
         if (node->val.str[0] == '\'') return VAR_CHAR;
         if (node->val.str[0] == '"') return VAR_STRING;
+        if (const_is_float(node->val.str)) return VAR_FLOAT;
         return VAR_INT;
+    }
+
+    for (nu_ast_node_t *c = node->first_child; c; c = c->next_sibling) {
+        if (infer_node_type(c) == VAR_FLOAT) return VAR_FLOAT;
     }
 
     if (node->first_child) {
@@ -361,7 +373,7 @@ nu_ast_node_t *parse_unary(void) {
     if (match('[')) {
         advance();
 
-        if (!is_type_token(current_tok)) {
+        if (!is_type_token(current_tok) && current_tok != FLOAT) {
             synerr(yylineno, tok_col, _("Expected type specifier inside cast brackets '[' ']'"));
         }
 
@@ -599,6 +611,77 @@ void parse_integer_decl(nu_ast_node_t *root) {
     expect(';', _("Expected ';' after declaration"));
 }
 
+static int const_is_float(const char *s) {
+    if (!s || s[0] < '0' || s[0] > '9') return 0;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) return 0;
+    return strchr(s, '.') || strchr(s, 'e') || strchr(s, 'E');
+}
+
+void parse_float_decl(nu_ast_node_t *root) {
+    expect(FLOAT, _("Expected 'float'"));
+
+    nu_ast_node_t *decl_node = newnode(root, AST_FLOAT_DECL);
+
+    if (!match(IDENTIFIER)) {
+        synerr(yylineno, tok_col, _("Expected an identifier for the float"));
+    }
+
+    char *varname = nu_strdup(yytext);
+
+    newstrnode(decl_node, AST_VAR_DECL, yytext);
+    advance();
+
+    symb *sym = symtab_add(SymTable, varname, VAR_FLOAT);
+
+    nu_free(g_mm, varname);
+
+    if (!sym) {
+        err(_("Failed to add float symbol"));
+    }
+
+    if (match('[')) {
+        parse_array_suffix(decl_node, sym, 0);
+        return;
+    }
+
+    if (match('=')) {
+        advance();
+        parse_expression(decl_node);
+    }
+
+    expect(';', _("Expected ';' after float declaration"));
+}
+
+void parse_funcptr_decl(nu_ast_node_t *root) {
+    expect(FUNCPTR, _("Expected 'funcptr'"));
+
+    nu_ast_node_t *decl_node = newnode(root, AST_INT_DECL);
+
+    if (!match(IDENTIFIER)) {
+        synerr(yylineno, tok_col, _("Expected an identifier for the function pointer"));
+    }
+
+    char *varname = nu_strdup(yytext);
+
+    newstrnode(decl_node, AST_VAR_DECL, yytext);
+    advance();
+
+    symb *sym = symtab_add(SymTable, varname, VAR_FUNCPTR);
+
+    nu_free(g_mm, varname);
+
+    if (!sym) {
+        err(_("Failed to add function pointer symbol"));
+    }
+
+    if (match('=')) {
+        advance();
+        parse_expression(decl_node);
+    }
+
+    expect(';', _("Expected ';' after function pointer declaration"));
+}
+
 static int is_type_token(int token) {
     return token == INT || token == CHAR;
 }
@@ -687,7 +770,7 @@ void parse_printf_stmt(nu_ast_node_t *parent) {
 void parse_block(nu_ast_node_t *parent);
 
 static int parse_type_specifier(nu_ast_node_t *parent) {
-    if (match(INT) || match(CHAR)) {
+    if (match(INT) || match(CHAR) || match(FLOAT)) {
         newstrnode(parent, AST_TYPE_SPEC, yytext);
         advance();
         return 1;
@@ -746,6 +829,8 @@ void parse_function_decl(nu_ast_node_t *root) {
             g_current_func_ret_type = VAR_INT;
         } else if (current_tok == CHAR) {
             g_current_func_ret_type = VAR_CHAR;
+        } else if (current_tok == FLOAT) {
+            g_current_func_ret_type = VAR_FLOAT;
         }
 
         nu_ast_node_t *ret_type_node = newnode(fn_node, AST_FUNC_RETURN_TYPE);
@@ -926,6 +1011,48 @@ void parse_if_stmt(nu_ast_node_t *root) {
     }
 }
 
+
+void parse_switch_stmt(nu_ast_node_t *root) {
+    expect(SWITCH, _("Expected 'switch'"));
+
+    nu_ast_node_t *switch_node = newnode(root, AST_SWITCH_STMT);
+
+    expect('(', _("Expected '(' after 'switch'"));
+    parse_expression(switch_node);
+
+    expect(')', _("Expected ')' after switch expression"));
+    expect('{', _("Expected '{' after switch expression"));
+
+    g_loop_depth++;
+
+    while (!match('}') && current_tok != 0) {
+        nu_ast_node_t *case_node;
+
+        if (match(CASE)) {
+            advance();
+            case_node = newnode(switch_node, AST_CASE_STMT);
+            parse_expression(case_node);
+            expect(':', _("Expected ':' after case value"));
+        } else if (match(DEFAULT)) {
+            advance();
+            case_node = newnode(switch_node, AST_CASE_STMT);
+            newstrnode(case_node, AST_CONST, "default");
+            expect(':', _("Expected ':' after 'default'"));
+        } else {
+            synerr(yylineno, tok_col, _("Expected 'case' or 'default' in switch body"));
+            break;
+        }
+
+        while (!match(CASE) && !match(DEFAULT) && !match('}') && current_tok != 0) {
+            parse_statement(case_node);
+        }
+    }
+
+    g_loop_depth--;
+
+    expect('}', _("Expected '}' after switch body"));
+}
+
 static void parse_statement(nu_ast_node_t *root) {
     switch (current_tok) {
         case EXTERN:
@@ -938,6 +1065,18 @@ static void parse_statement(nu_ast_node_t *root) {
 
         case INT:
             parse_integer_decl(root);
+            break;
+
+        case FUNCPTR:
+            parse_funcptr_decl(root);
+            break;
+
+        case FLOAT:
+            parse_float_decl(root);
+            break;
+
+        case SWITCH:
+            parse_switch_stmt(root);
             break;
 
         case FUNC:

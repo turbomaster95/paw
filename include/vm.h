@@ -7,7 +7,9 @@
 
 #define NOSRY_GLUE_GLOBAL
 #include <vmglue.h>
+#define register
 #include <nosry/vm.h>
+#undef register
 
 #define NUM_REGS MAX_REGS
 
@@ -42,6 +44,9 @@ typedef struct {
     Instruction *instructions;
     size_t count;
     size_t capacity;
+    VMException *exceptions;
+    size_t exception_count;
+    size_t exception_capacity;
 } BytecodeBuffer;
 
 #define ENCODE_I(op, r1, imm_val)    ((Inst){ .opcode = (u8)(op), .dest = (u8)(r1), .imm = (i32)(imm_val) })
@@ -110,6 +115,34 @@ typedef struct {
 #define EMIT_LOADB_MEM(dest_r, base_r, off) INST_LOADB(dest_r, base_r, off)
 #define EMIT_LOADB_PC(dest_r, off)         INST_LOADB_PC(dest_r, off)
 #define EMIT_STOREB_MEM(src_r, base_r, off) INST_STOREB(src_r, base_r, off)
+
+#define EMIT_GETFP(dest_r)                   INST_GETFP(dest_r)
+#define EMIT_SETFP(src_r)                    INST_SETFP(src_r)
+#define EMIT_LDF(dest_r, off)                INST_LDF(dest_r, off)
+#define EMIT_STF(src_r, off)                 INST_STF(src_r, off)
+#define EMIT_LDFB(dest_r, off)               INST_LDFB(dest_r, off)
+#define EMIT_STFB(src_r, off)                INST_STFB(src_r, off)
+#define EMIT_CALL_REG(src_r)                 INST_CALL_REG(src_r)
+#define EMIT_JMP_REG(src_r)                  INST_JMP_REG(src_r)
+#define EMIT_PUSHM(mask)                     INST_PUSHM(mask)
+#define EMIT_POPM(mask)                      INST_POPM(mask)
+#define EMIT_SAR(dest_r, off)                INST_SAR(dest_r, off)
+#define EMIT_SDIV(dest_r, src_r)             INST_SDIV(dest_r, src_r)
+#define EMIT_SMOD(dest_r, src_r)             INST_SMOD(dest_r, src_r)
+#define EMIT_LEA(dest_r, src_r, off)         INST_LEA(dest_r, src_r, off)
+#define EMIT_MEMCPY(dest_r, src_r, len)      INST_MEMCPY(dest_r, src_r, len)
+#define EMIT_MEMSET(dest_r, src_r, len)      INST_MEMSET(dest_r, src_r, len)
+#define EMIT_THROW(src_r)                    INST_THROW(src_r)
+
+#ifndef NOSRY_NO_FLOAT
+#define EMIT_FADD(dest_r, src_r)             INST_FADD(dest_r, src_r)
+#define EMIT_FSUB(dest_r, src_r)             INST_FSUB(dest_r, src_r)
+#define EMIT_FMUL(dest_r, src_r)             INST_FMUL(dest_r, src_r)
+#define EMIT_FDIV(dest_r, src_r)             INST_FDIV(dest_r, src_r)
+#define EMIT_FCMP(dest_r, src_r)             INST_FCMP(dest_r, src_r)
+#define EMIT_I2F(dest_r, src_r)              INST_I2F(dest_r, src_r)
+#define EMIT_F2I(dest_r, src_r)              INST_F2I(dest_r, src_r)
+#endif
 
 int32_t run_paw_vm(VM *vm, Memory *mem, size_t prog_len);
 
