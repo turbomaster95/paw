@@ -13,3 +13,5 @@ wasmbuild/
 
 nekpo_artifacts
 build-*
+
+include/nu.h
