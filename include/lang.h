@@ -55,7 +55,10 @@
     X(AST_IF_STMT) \
     X(AST_SWITCH_STMT) \
     X(AST_CASE_STMT) \
-    X(AST_FLOAT_DECL)
+    X(AST_FLOAT_DECL) \
+    X(AST_ADDR) \
+    X(AST_DEREF)
+
 
 typedef enum {
 #define DEFINE_ENUM(name) name,

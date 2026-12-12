@@ -376,6 +376,12 @@ static var_type_t expr_var_type(nu_ast_node_t *node) {
             return sym ? sym->type : VAR_UNKNOWN;
         }
 
+	case AST_DEREF:
+	    return expr_var_type(node->first_child);  /* pointer to T -> T */
+
+	case AST_ADDR:
+	    return VAR_INT;  /* addresses are just ints in Paw */
+
         case AST_ARRAY_INDEX:
             return expr_var_type(node->first_child);
 
@@ -813,6 +819,18 @@ static int compile_assignment_node(nu_ast_node_t *node, int target_reg) {
         return target_reg;
     }
 
+    if (var_node->type == AST_DEREF) {
+        /* *p = val */
+        int ptr_reg = R2;
+
+        compile_expr(var_node->first_child, ptr_reg);  /* load pointer */
+        compile_expr(val_node, R1);                     /* load value */
+        emit(EMIT_STORE_MEM(R1, ptr_reg, 0));           /* store through it */
+
+        if (target_reg != R1) emit(EMIT_MOV(target_reg, R1));
+        return target_reg;
+    }
+
     if (var_node->type == AST_ARRAY_INDEX) {
         symb *sym = NULL;
 
@@ -1098,6 +1116,54 @@ int compile_expr(nu_ast_node_t *node, int target_reg) {
                     emit_convert(target_reg, from, to);
                 }
             }
+
+            return target_reg;
+        }
+
+        case AST_ADDR: {
+            nu_ast_node_t *operand = node->first_child;
+
+            if (!operand || operand->type != AST_IDENT || !operand->val.str) {
+                emit(EMIT_LOAD(target_reg, 0));
+                return target_reg;
+            }
+
+            symb *sym = symtab_lookup(SymTable, operand->val.str);
+
+            if (!sym) {
+                fprintf(stderr, _("Error: Undefined variable '%s'\n"), operand->val.str);
+                emit(EMIT_LOAD(target_reg, 0));
+                return target_reg;
+            }
+
+            if (sym->scope == SCOPE_GLOBAL) {
+                if (!sym->storage_allocated) {
+                    sym->location = alloc_global_storage(4);
+                    sym->storage_allocated = sym->location >= 0;
+                }
+                emit(EMIT_LOAD(target_reg, RAM_SIZE - 4));
+                int off = global_fp_offset(sym->location);
+                if (off != 0) emit(EMIT_LEA(target_reg, target_reg, off));
+            } else {
+                emit(EMIT_GETFP(target_reg));
+                if (sym->location != 0) emit(EMIT_LEA(target_reg, target_reg, sym->location));
+            }
+
+            return target_reg;
+        }
+
+        case AST_DEREF: {
+            nu_ast_node_t *operand = node->first_child;
+
+            if (!operand) {
+                emit(EMIT_LOAD(target_reg, 0));
+                return target_reg;
+            }
+
+            int ptr_reg = (target_reg == R1) ? R2 : R1;
+
+            compile_expr(operand, ptr_reg);
+            emit(EMIT_LOAD_MEM(target_reg, ptr_reg, 0));
 
             return target_reg;
         }

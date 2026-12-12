@@ -1,0 +1,50 @@
+func swap(int* a, int* b) {
+    int tmp = *a;
+    *a = *b;
+    *b = tmp;
+}
+
+func increment(int* p) {
+    *p = *p + 1;
+}
+
+func main() {
+    int x = 10;
+    int* p = @x;
+    print(*p);
+    *p = 99;
+    print(x);
+    print(*p);
+
+    int y = 5;
+    p = @y;
+    *p = 42;
+    print(y);
+    print(*p);
+
+    int z = 0;
+    int* a = @z;
+    int* b = @z;
+    *a = 7;
+    print(*b);
+    *b = 8;
+    print(*a);
+
+    int m = 1;
+    int n = 2;
+    swap(@m, @n);
+    print(m);
+    print(n);
+
+    int c = 100;
+    increment(@c);
+    increment(@c);
+    print(c);
+
+    int* g = @global_val;
+    *g = 55;
+    print(global_val);
+    print(*g);
+}
+
+int global_val = 0;   

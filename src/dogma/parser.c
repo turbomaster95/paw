@@ -62,6 +62,8 @@ const char *tokname(int token) {
         case CASE: return _("CASE");
         case DEFAULT: return _("DEFAULT");
         case FLOAT: return _("FLOAT");
+	case AST_DEREF: return _("DEREF");
+	case AST_ADDR:  return _("ADDR");
         default:
             if (token > 0 && token < 256) {
                 static char buf[2] = {0};
@@ -394,7 +396,7 @@ nu_ast_node_t *parse_unary(void) {
         return cast_node;
     }
 
-    if (current_tok == '-' || current_tok == '~' || current_tok == '!') {
+    if (current_tok == '-' || current_tok == '~' || current_tok == '!' || current_tok == '*' || current_tok == '@') {
         int op = current_tok;
 
         uint32_t op_type;
@@ -403,9 +405,13 @@ nu_ast_node_t *parse_unary(void) {
             op_type = AST_NEGATIVE;
         } else if (op == '~') {
             op_type = AST_BNOT;
-        } else {
+        } else if (op == '!') {
             op_type = AST_LNOT;
-        }
+        } else if (op == '*') {
+	    op_type = AST_DEREF;
+        } else {
+            op_type = AST_ADDR;
+	}
 
         char op_str[2] = {(char)op, '\0'};
 
@@ -578,6 +584,10 @@ void parse_return_stmt(nu_ast_node_t *root) {
 
 void parse_integer_decl(nu_ast_node_t *root) {
     expect(INT, _("Expected 'int'"));
+
+    if (match('*')) {
+        advance();
+    }
 
     nu_ast_node_t *int_node = newnode(root, AST_INT_DECL);
 
@@ -773,9 +783,11 @@ static int parse_type_specifier(nu_ast_node_t *parent) {
     if (match(INT) || match(CHAR) || match(FLOAT)) {
         newstrnode(parent, AST_TYPE_SPEC, yytext);
         advance();
+        if (match('*')) {
+            advance();
+        }
         return 1;
     }
-
     return 0;
 }
 
