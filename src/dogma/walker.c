@@ -821,7 +821,7 @@ static int compile_assignment_node(nu_ast_node_t *node, int target_reg) {
 
     if (var_node->type == AST_DEREF) {
         /* *p = val */
-        int ptr_reg = R2;
+        int ptr_reg = R3;
 
         compile_expr(var_node->first_child, ptr_reg);  /* load pointer */
         compile_expr(val_node, R1);                     /* load value */

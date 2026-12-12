@@ -62,8 +62,6 @@ const char *tokname(int token) {
         case CASE: return _("CASE");
         case DEFAULT: return _("DEFAULT");
         case FLOAT: return _("FLOAT");
-	case AST_DEREF: return _("DEREF");
-	case AST_ADDR:  return _("ADDR");
         default:
             if (token > 0 && token < 256) {
                 static char buf[2] = {0};
@@ -1133,6 +1131,33 @@ static void parse_statement(nu_ast_node_t *root) {
             if (match('=')) {
                 if (expr->type != AST_IDENT &&
                     expr->type != AST_ARRAY_INDEX) {
+                    synerr(yylineno, tok_col, _("Invalid assignment target"));
+                }
+
+                advance();
+
+                nu_ast_node_t *assign_node = newnode(root, AST_ASSIGN_STMT);
+
+                nu_ast_add_child(assign_node, expr);
+                parse_expression(assign_node);
+
+                expect(';', _("Expected ';' after assignment"));
+            } else {
+                if (expr) {
+                    nu_ast_add_child(root, expr);
+                }
+
+                expect(';', _("Expected ';' after statement"));
+            }
+
+            break;
+        }
+
+	case '*': {
+            nu_ast_node_t *expr = parse_expression_prec(1);
+
+            if (match('=')) {
+                if (expr->type != AST_DEREF) {
                     synerr(yylineno, tok_col, _("Invalid assignment target"));
                 }
 
