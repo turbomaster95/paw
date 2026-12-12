@@ -1,13 +1,5 @@
-/* NOSRY integration tests for PAW (VM/codegen layer only).
- *
- * PAW source has no try/catch syntax yet, so these tests drive
- * the NOSRY VM through PAW's EMIT_* wrappers in <vm.h> and through the
- * SEC_EXCEPTIONS file section (VM_export_stream/VM_import_stream), which
- * is the same path pawv uses to load .pawv files.
- *
- * Build & run (from repo root):
- *   cc -std=c11 -Wall -Wextra -Iinclude -Ilib tests/nosry_vm_test.c -o $TMPDIR/nosry_vm_test -lm && $TMPDIR/nosry_vm_test
- */
+// cc -std=c11 -Wall -Wextra -Iinclude -Ilib tests/nosry_vm_test.c -o $TMPDIR/nosry_vm_test -lm && $TMPDIR/nosry_vm_test
+
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
