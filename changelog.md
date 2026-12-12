@@ -1,4 +1,4 @@
-# Unreleased
+# v0.1.1
 - Signed arithmetic: `/` and `%` now emit `SDIV`/`SMOD` (PAW ints are signed; division rounds toward zero, matching the compile-time evaluator), and `>>` is an arithmetic shift (`SAR` for constant counts, `SHRR` + sign extension otherwise) instead of logical. Fixes wrong results for negative operands; see `tests/signed.paw`.
 - Floating point: new `float` type (declarations, arrays, parameters, `-> float` returns), floating literals (`1.5`, `1e3`), `[float]`/`[int]` casts, `FADD`/`FSUB`/`FMUL`/`FDIV`/`FCMP` with automatic `I2F`/`F2I` conversions at mixed-type operations, assignments, declarations and returns, and `%f` printing in `pawv`. Float `%` has no opcode and truncates operands to int (`SMOD`, then back). All float emission is guarded by `NOSRY_NO_FLOAT`. See `tests/float.paw`.
 - Register preservation: every function prologue now saves R1/R2/R13/R14 with `PUSHM` (after parameters are stored) and every return restores them with `POPM` before `RET`, so callers may hold values in those registers across calls.
