@@ -12,8 +12,8 @@
 #define NEED_FORMAT
 #include <common.h>
 
-#define WORD_SIZE 4
-#define GLOBAL_DATA_BASE 4
+#define WORD_SIZE ((int)sizeof(vword))
+#define GLOBAL_DATA_BASE ((size_t)sizeof(vword))
 
 #define MAX_LOOP_DEPTH 64
 
@@ -34,7 +34,6 @@ static BytecodeBuffer *code_buf = NULL;
 static bool in_function = false;
 static int current_frame_bytes = 0;
 static size_t global_data_offset = GLOBAL_DATA_BASE;
-
 
 #define MAX_FUNCTIONS 256
 #define MAX_CALL_PATCHES 4096
@@ -112,7 +111,7 @@ static void collect_local_symbols(nu_ast_node_t *node) {
                 if (sym) {
                     sym->scope = SCOPE_LOCAL;
                     sym->is_const = node->type == AST_CONST_DECL;
-                    for (nu_ast_node_t *c = node->first_child; c; c = c->next_sibling) if (c->type == AST_ARRAY_SIZE) { sym->is_array = 1; sym->array_size = (size_t)c->val.i64; sym->elem_size = type == VAR_CHAR ? 1 : 4; }
+                    for (nu_ast_node_t *c = node->first_child; c; c = c->next_sibling) if (c->type == AST_ARRAY_SIZE) { sym->is_array = 1; sym->array_size = (size_t)c->val.i64; sym->elem_size = type == VAR_CHAR ? 1 : WORD_SIZE; }
                 }
             }
         }
@@ -131,7 +130,7 @@ static void rebuild_global_symbols(nu_ast_node_t *root) {
             if (!sym) continue;
             sym->scope = SCOPE_GLOBAL;
             sym->is_const = n->type == AST_CONST_DECL;
-            for (nu_ast_node_t *c = n->first_child; c; c = c->next_sibling) if (c->type == AST_ARRAY_SIZE) { sym->is_array = 1; sym->array_size = (size_t)c->val.i64; sym->elem_size = sym->type == VAR_CHAR ? 1 : 4; }
+            for (nu_ast_node_t *c = n->first_child; c; c = c->next_sibling) if (c->type == AST_ARRAY_SIZE) { sym->is_array = 1; sym->array_size = (size_t)c->val.i64; sym->elem_size = sym->type == VAR_CHAR ? 1 : WORD_SIZE; }
         } else if (n->type == AST_EXTERN_DECL && n->val.str) {
             symb *sym = symtab_add(SymTable, n->val.str, VAR_STRING);
             if (sym) { sym->is_ffi = 1; sym->scope = SCOPE_GLOBAL; }
@@ -140,7 +139,6 @@ static void rebuild_global_symbols(nu_ast_node_t *root) {
 }
 
 static void emit_function_return(void) {
-
     emit(EMIT_POPM((1u << R1) | (1u << R2) | (1u << R13) | (1u << R14)));
 
     emit(EMIT_RET());
@@ -176,18 +174,17 @@ static int alloc_stack_offset(int size_bytes) {
 }
 
 static int alloc_global_storage(size_t size) {
-    size_t aligned = (global_data_offset + 3u) & ~3u;
+    size_t aligned = (global_data_offset + WORD_SIZE - 1) & ~((size_t)WORD_SIZE - 1);
 
-    if (size == 0) {
-        size = 4;
-    }
+    if (size == 0) size = WORD_SIZE;
+    size = (size + WORD_SIZE - 1) & ~((size_t)WORD_SIZE - 1);
 
-    if (aligned > RAM_SIZE - 4 || size > RAM_SIZE - 4 - aligned) {
+    if (aligned > RAM_SIZE - WORD_SIZE || size > RAM_SIZE - WORD_SIZE - aligned) {
         fprintf(stderr, _("Error: global data area is too large\n"));
         return -1;
     }
 
-    if (aligned + size >= RAM_SIZE - 4) {
+    if (aligned + size >= RAM_SIZE - WORD_SIZE) {
         fprintf(stderr, _("Error: global data overlaps stack\n"));
         return -1;
     }
@@ -625,9 +622,7 @@ static void emit_array_address(nu_ast_node_t *node, symb *sym, int target_reg, i
 
     compile_expr(index, index_reg);
 
-    if (sym->elem_size == 4) {
-        emit(EMIT_SHL(index_reg, index_reg, 2));
-    }
+    if (sym->elem_size == WORD_SIZE) emit(EMIT_SHL(index_reg, index_reg, WORD_SIZE == 8 ? 3 : 2));
 
     int base_offset;
 
@@ -916,7 +911,7 @@ static int compile_assignment_node(nu_ast_node_t *node, int target_reg) {
 
     if (sym->scope == SCOPE_GLOBAL) {
         if (!sym->storage_allocated) {
-            sym->location = alloc_global_storage(4);
+            sym->location = alloc_global_storage(WORD_SIZE);
 
             if (sym->location < 0) {
                 return target_reg;
@@ -996,7 +991,7 @@ int compile_expr(nu_ast_node_t *node, int target_reg) {
 
             if (sym->scope == SCOPE_GLOBAL) {
                 if (!sym->storage_allocated) {
-                    sym->location = alloc_global_storage(4);
+                    sym->location = alloc_global_storage(WORD_SIZE);
 
                     if (sym->location < 0) {
                         emit(EMIT_LOAD(target_reg, 0));
@@ -1138,7 +1133,7 @@ int compile_expr(nu_ast_node_t *node, int target_reg) {
 
             if (sym->scope == SCOPE_GLOBAL) {
                 if (!sym->storage_allocated) {
-                    sym->location = alloc_global_storage(4);
+                    sym->location = alloc_global_storage(WORD_SIZE);
                     sym->storage_allocated = sym->location >= 0;
                 }
                 emit(EMIT_LOAD(target_reg, RAM_SIZE - 4));
@@ -1385,7 +1380,7 @@ int compile_expr(nu_ast_node_t *node, int target_reg) {
                 for (nu_ast_node_t *arg = node->first_child; arg; arg = arg->next_sibling) { compile_expr(arg, R1); emit(EMIT_PUSH(R1)); }
                 if (ptrsym->scope == SCOPE_GLOBAL) {
                     if (!ptrsym->storage_allocated) {
-                        ptrsym->location = alloc_global_storage(4);
+                        ptrsym->location = alloc_global_storage(WORD_SIZE);
                         ptrsym->storage_allocated = ptrsym->location >= 0;
                     }
                     emit(EMIT_LOAD(R14, RAM_SIZE - 4));
@@ -1601,7 +1596,7 @@ void compile_node(nu_ast_node_t *node) {
                 symb *sym = symtab_add(SymTable, name, type);
                 if (!sym) continue;
                 sym->scope = SCOPE_LOCAL;
-                sym->location = alloc_stack_offset(4);
+                sym->location = alloc_stack_offset(WORD_SIZE);
                 sym->storage_allocated = sym->location != 0;
                 param_symbols[param_count++] = sym;
             }
@@ -1743,7 +1738,7 @@ void compile_node(nu_ast_node_t *node) {
             int table_addr = -1;
             int table_size = max_value + 1;
             if (dense) {
-                table_addr = alloc_global_storage((size_t)table_size * 4);
+                table_addr = alloc_global_storage((size_t)table_size * WORD_SIZE);
                 if (table_addr < 0) dense = 0;
             }
 
@@ -2044,7 +2039,7 @@ void compile_node(nu_ast_node_t *node) {
                 sym->scope = SCOPE_LOCAL;
 
                 if (!sym->storage_allocated) {
-                    sym->location = alloc_stack_offset(4);
+                    sym->location = alloc_stack_offset(WORD_SIZE);
 
                     if (sym->location == 0) {
                         break;
@@ -2065,7 +2060,7 @@ void compile_node(nu_ast_node_t *node) {
                 sym->scope = SCOPE_GLOBAL;
 
                 if (!sym->storage_allocated) {
-                    sym->location = alloc_global_storage(4);
+                    sym->location = alloc_global_storage(WORD_SIZE);
 
                     if (sym->location < 0) {
                         break;
