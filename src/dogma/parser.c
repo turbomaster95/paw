@@ -36,7 +36,12 @@ static nu_ast_node_t *parse_primary(nu_ast_node_t *parent);
 static nu_ast_node_t *parse_postfix(void);
 static nu_ast_node_t *parse_identifier_expr(void);
 static void parse_statement(nu_ast_node_t *root);
+static void parse_block(nu_ast_node_t *parent);
 static int const_is_float(const char *s);
+void parse_integer_decl(nu_ast_node_t *root);
+void parse_float_decl(nu_ast_node_t *root);
+void parse_bool_decl(nu_ast_node_t *root);
+void parse_char_decl(nu_ast_node_t *root);
 
 const char *tokname(int token) {
     switch (token) {
@@ -62,6 +67,16 @@ const char *tokname(int token) {
         case CASE: return _("CASE");
         case DEFAULT: return _("DEFAULT");
         case FLOAT: return _("FLOAT");
+        case FOR: return _("FOR");
+        case DO: return _("DO");
+        case BOOL: return _("BOOL");
+        case TRUE: return _("TRUE");
+        case FALSE: return _("FALSE");
+        case ANDAND: return _("ANDAND");
+        case OROR: return _("OROR");
+        case TRY: return _("TRY");
+        case CATCH: return _("CATCH");
+        case THROW: return _("THROW");
         default:
             if (token > 0 && token < 256) {
                 static char buf[2] = {0};
@@ -247,6 +262,18 @@ static nu_ast_node_t *parse_primary(nu_ast_node_t *parent) {
         return node;
     }
 
+    if (match(TRUE)) {
+        nu_ast_node_t *node = newstrnode(NULL, AST_CONST, "1");
+        advance();
+        return node;
+    }
+
+    if (match(FALSE)) {
+        nu_ast_node_t *node = newstrnode(NULL, AST_CONST, "0");
+        advance();
+        return node;
+    }
+
     if (match(STRING_LITERAL)) {
         nu_ast_node_t *node = newstrnode(NULL, AST_CONST, yytext);
         advance();
@@ -293,6 +320,7 @@ static var_type_t infer_node_type(nu_ast_node_t *node) {
         if (strcmp(node->val.str, "char") == 0) return VAR_CHAR;
         if (strcmp(node->val.str, "int") == 0) return VAR_INT;
         if (strcmp(node->val.str, "float") == 0) return VAR_FLOAT;
+        if (strcmp(node->val.str, "bool") == 0) return VAR_BOOL;
     }
 
     if (node->type == AST_IDENT && node->val.str) {
@@ -327,22 +355,24 @@ static var_type_t infer_node_type(nu_ast_node_t *node) {
 
 static int get_tok_precedence(int tok) {
     switch (tok) {
-        case '|': return 1;
-        case '^': return 2;
-        case '&': return 3;
+        case OROR: return 1;
+        case ANDAND: return 2;
+        case '|': return 3;
+        case '^': return 4;
+        case '&': return 5;
         case EQ:                    /* == */
-        case NEQ: return 4;         /* != */
+        case NEQ: return 6;         /* != */
         case '<':
         case '>':
         case LEQ:                   /* <= */
-        case GEQ: return 5;         /* >= */
+        case GEQ: return 7;         /* >= */
         case SHL:
-        case SHR: return 6;
+        case SHR: return 8;
         case '+':
-        case '-': return 7;
+        case '-': return 9;
         case '*':
         case '/':
-        case '%': return 8;
+        case '%': return 10;
         default: return 0;
     }
 }
@@ -365,6 +395,8 @@ static uint32_t get_ast_op_type(int tok) {
         case GEQ: return AST_GEQ;
         case EQ:  return AST_EQ;
         case NEQ: return AST_NEQ;
+        case ANDAND: return AST_LAND;
+        case OROR: return AST_LOR;
         default: return 0;
     }
 }
@@ -660,6 +692,41 @@ void parse_float_decl(nu_ast_node_t *root) {
     expect(';', _("Expected ';' after float declaration"));
 }
 
+void parse_bool_decl(nu_ast_node_t *root) {
+    expect(BOOL, _("Expected 'bool'"));
+
+    nu_ast_node_t *decl_node = newnode(root, AST_BOOL_DECL);
+
+    if (!match(IDENTIFIER)) {
+        synerr(yylineno, tok_col, _("Expected an identifier for the bool"));
+    }
+
+    char *varname = nu_strdup(yytext);
+
+    newstrnode(decl_node, AST_VAR_DECL, yytext);
+    advance();
+
+    symb *sym = symtab_add(SymTable, varname, VAR_BOOL);
+
+    nu_free(g_mm, varname);
+
+    if (!sym) {
+        err(_("Failed to add bool symbol"));
+    }
+
+    if (match('[')) {
+        parse_array_suffix(decl_node, sym, 0);
+        return;
+    }
+
+    if (match('=')) {
+        advance();
+        parse_expression(decl_node);
+    }
+
+    expect(';', _("Expected ';' after bool declaration"));
+}
+
 void parse_funcptr_decl(nu_ast_node_t *root) {
     expect(FUNCPTR, _("Expected 'funcptr'"));
 
@@ -691,7 +758,7 @@ void parse_funcptr_decl(nu_ast_node_t *root) {
 }
 
 static int is_type_token(int token) {
-    return token == INT || token == CHAR;
+    return token == INT || token == CHAR || token == FLOAT || token == BOOL;
 }
 
 void parse_constvar_decl(nu_ast_node_t *root) {
@@ -701,7 +768,10 @@ void parse_constvar_decl(nu_ast_node_t *root) {
         synerr(yylineno, tok_col, _("Expected type after 'const'"));
     }
 
-    var_type_t var_type = (current_tok == CHAR) ? VAR_CHAR : VAR_INT;
+    var_type_t var_type = VAR_INT;
+    if (current_tok == CHAR) var_type = VAR_CHAR;
+    else if (current_tok == FLOAT) var_type = VAR_FLOAT;
+    else if (current_tok == BOOL) var_type = VAR_BOOL;
 
     advance();
 
@@ -778,7 +848,7 @@ void parse_printf_stmt(nu_ast_node_t *parent) {
 void parse_block(nu_ast_node_t *parent);
 
 static int parse_type_specifier(nu_ast_node_t *parent) {
-    if (match(INT) || match(CHAR) || match(FLOAT)) {
+    if (match(INT) || match(CHAR) || match(FLOAT) || match(BOOL)) {
         newstrnode(parent, AST_TYPE_SPEC, yytext);
         advance();
         if (match('*')) {
@@ -989,7 +1059,85 @@ void parse_while_stmt(nu_ast_node_t *root) {
     expect(')', _("Expected ')' after condition"));
 
     g_loop_depth++;
-    parse_block(while_node);
+    if (match('{')) parse_block(while_node);
+    else parse_statement(while_node);
+    g_loop_depth--;
+}
+
+void parse_do_while_stmt(nu_ast_node_t *root) {
+    expect(DO, _("Expected 'do'"));
+
+    nu_ast_node_t *do_node = newnode(root, AST_DO_WHILE_STMT);
+
+    g_loop_depth++;
+    if (match('{')) parse_block(do_node);
+    else parse_statement(do_node);
+    g_loop_depth--;
+
+    expect(WHILE, _("Expected 'while' after do body"));
+    expect('(', _("Expected '(' after 'while'"));
+    parse_expression(do_node);
+    expect(')', _("Expected ')' after condition"));
+    expect(';', _("Expected ';' after do-while"));
+}
+
+void parse_for_stmt(nu_ast_node_t *root) {
+    expect(FOR, _("Expected 'for'"));
+    expect('(', _("Expected '(' after 'for'"));
+
+    nu_ast_node_t *for_node = newnode(root, AST_FOR_STMT);
+
+    if (!match(';')) {
+        if (match(INT)) parse_integer_decl(for_node);
+        else if (match(FLOAT)) parse_float_decl(for_node);
+        else if (match(BOOL)) parse_bool_decl(for_node);
+        else if (match(CHAR)) parse_char_decl(for_node);
+        else {
+            nu_ast_node_t *expr = parse_expression_prec(1);
+            if (expr) {
+                if (match('=')) {
+                    advance();
+                    nu_ast_node_t *assign_node = newnode(for_node, AST_ASSIGN_STMT);
+                    nu_ast_add_child(assign_node, expr);
+                    parse_expression(assign_node);
+                } else {
+                    nu_ast_add_child(for_node, expr);
+                }
+            }
+            expect(';', _("Expected ';' after for init"));
+        }
+    } else {
+        newnode(for_node, AST_BLOCK);
+        advance();
+    }
+
+    if (!match(';')) {
+        parse_expression(for_node);
+    } else {
+        newstrnode(for_node, AST_CONST, "1");
+    }
+    expect(';', _("Expected ';' after for condition"));
+
+    if (!match(')')) {
+        nu_ast_node_t *expr = parse_expression_prec(1);
+        if (expr) {
+            if (match('=')) {
+                advance();
+                nu_ast_node_t *assign_node = newnode(for_node, AST_ASSIGN_STMT);
+                nu_ast_add_child(assign_node, expr);
+                parse_expression(assign_node);
+            } else {
+                nu_ast_add_child(for_node, expr);
+            }
+        }
+    } else {
+        newnode(for_node, AST_BLOCK);
+    }
+    expect(')', _("Expected ')' after for increment"));
+
+    g_loop_depth++;
+    if (match('{')) parse_block(for_node);
+    else parse_statement(for_node);
     g_loop_depth--;
 }
 
@@ -1019,6 +1167,32 @@ void parse_if_stmt(nu_ast_node_t *root) {
             parse_statement(if_node);
         }
     }
+}
+
+void parse_throw_stmt(nu_ast_node_t *root) {
+    expect(THROW, _("Expected 'throw'"));
+    nu_ast_node_t *throw_node = newnode(root, AST_THROW_STMT);
+    parse_expression(throw_node);
+    expect(';', _("Expected ';' after throw expression"));
+}
+
+void parse_try_stmt(nu_ast_node_t *root) {
+    expect(TRY, _("Expected 'try'"));
+    nu_ast_node_t *try_node = newnode(root, AST_TRY_STMT);
+    if (match('{')) parse_block(try_node);
+    else parse_statement(try_node);
+
+    expect(CATCH, _("Expected 'catch' after try block"));
+    expect('(', _("Expected '(' after 'catch'"));
+    if (!match(IDENTIFIER)) {
+        synerr(yylineno, tok_col, _("Expected identifier in catch"));
+    }
+    newstrnode(try_node, AST_IDENT, yytext);
+    advance();
+    expect(')', _("Expected ')' after catch identifier"));
+
+    if (match('{')) parse_block(try_node);
+    else parse_statement(try_node);
 }
 
 
@@ -1085,6 +1259,10 @@ static void parse_statement(nu_ast_node_t *root) {
             parse_float_decl(root);
             break;
 
+        case BOOL:
+            parse_bool_decl(root);
+            break;
+
         case SWITCH:
             parse_switch_stmt(root);
             break;
@@ -1095,6 +1273,22 @@ static void parse_statement(nu_ast_node_t *root) {
 
         case WHILE:
             parse_while_stmt(root);
+            break;
+
+        case DO:
+            parse_do_while_stmt(root);
+            break;
+
+        case FOR:
+            parse_for_stmt(root);
+            break;
+
+        case TRY:
+            parse_try_stmt(root);
+            break;
+
+        case THROW:
+            parse_throw_stmt(root);
             break;
 
 	case BREAK:

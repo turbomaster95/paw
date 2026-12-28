@@ -61,6 +61,7 @@ static size_t g_call_patch_count = 0;
 static int g_current_function = -1;
 
 static void emit(Instruction inst);
+static bool bytecode_add_exception(BytecodeBuffer *buf, vword try_start_pc, vword try_end_pc, vword catch_pc);
 
 static int function_param_count(nu_ast_node_t *fn) {
     for (nu_ast_node_t *c = fn ? fn->first_child : NULL; c; c = c->next_sibling) if (c->type == AST_PARAM_LIST) { int n = 0; for (nu_ast_node_t *p = c->first_child; p; p = p->next_sibling) if (p->type == AST_PARAM) n++; return n; }
@@ -99,20 +100,38 @@ static int find_function_entry(const char *name) {
     return -1;
 }
 
+static var_type_t decl_var_type(uint32_t node_type) {
+    if (node_type == AST_CHAR_DECL) return VAR_CHAR;
+    if (node_type == AST_FLOAT_DECL) return VAR_FLOAT;
+    if (node_type == AST_BOOL_DECL) return VAR_BOOL;
+    return VAR_INT;
+}
+
 static void collect_local_symbols(nu_ast_node_t *node) {
     if (!node || node->type == AST_FUNC_DECL) return;
-    if (node->type == AST_INT_DECL || node->type == AST_CHAR_DECL || node->type == AST_CONST_DECL || node->type == AST_FLOAT_DECL) {
+    if (node->type == AST_INT_DECL || node->type == AST_CHAR_DECL || node->type == AST_CONST_DECL || node->type == AST_FLOAT_DECL || node->type == AST_BOOL_DECL) {
         nu_ast_node_t *var = node->first_child;
         if (var && var->val.str && (var->type == AST_VAR_DECL || var->type == AST_IDENT)) {
             symb *existing = symtab_lookup(SymTable, var->val.str);
             if (!existing || existing->scope != SCOPE_LOCAL) {
-                var_type_t type = node->type == AST_CHAR_DECL ? VAR_CHAR : (node->type == AST_FLOAT_DECL ? VAR_FLOAT : VAR_INT);
+                var_type_t type = decl_var_type(node->type);
                 symb *sym = symtab_add(SymTable, var->val.str, type);
                 if (sym) {
                     sym->scope = SCOPE_LOCAL;
                     sym->is_const = node->type == AST_CONST_DECL;
                     for (nu_ast_node_t *c = node->first_child; c; c = c->next_sibling) if (c->type == AST_ARRAY_SIZE) { sym->is_array = 1; sym->array_size = (size_t)c->val.i64; sym->elem_size = type == VAR_CHAR ? 1 : WORD_SIZE; }
                 }
+            }
+        }
+    }
+    if (node->type == AST_TRY_STMT) {
+        nu_ast_node_t *try_block = node->first_child;
+        nu_ast_node_t *catch_ident = try_block ? try_block->next_sibling : NULL;
+        if (catch_ident && catch_ident->type == AST_IDENT && catch_ident->val.str) {
+            symb *existing = symtab_lookup(SymTable, catch_ident->val.str);
+            if (!existing || existing->scope != SCOPE_LOCAL) {
+                symb *sym = symtab_add(SymTable, catch_ident->val.str, VAR_INT);
+                if (sym) { sym->scope = SCOPE_LOCAL; }
             }
         }
     }
@@ -123,10 +142,10 @@ static void rebuild_global_symbols(nu_ast_node_t *root) {
     if (!SymTable) return;
     SymTable->head = NULL;
     for (nu_ast_node_t *n = root ? root->first_child : NULL; n; n = n->next_sibling) {
-        if (n->type == AST_INT_DECL || n->type == AST_CHAR_DECL || n->type == AST_CONST_DECL || n->type == AST_FLOAT_DECL) {
+        if (n->type == AST_INT_DECL || n->type == AST_CHAR_DECL || n->type == AST_CONST_DECL || n->type == AST_FLOAT_DECL || n->type == AST_BOOL_DECL) {
             nu_ast_node_t *var = n->first_child;
             if (!var || !var->val.str) continue;
-            symb *sym = symtab_add(SymTable, var->val.str, n->type == AST_CHAR_DECL ? VAR_CHAR : (n->type == AST_FLOAT_DECL ? VAR_FLOAT : VAR_INT));
+            symb *sym = symtab_add(SymTable, var->val.str, decl_var_type(n->type));
             if (!sym) continue;
             sym->scope = SCOPE_GLOBAL;
             sym->is_const = n->type == AST_CONST_DECL;
@@ -387,6 +406,7 @@ static var_type_t expr_var_type(nu_ast_node_t *node) {
                 if (strcmp(node->val.str, "char") == 0) return VAR_CHAR;
                 if (strcmp(node->val.str, "int") == 0) return VAR_INT;
                 if (strcmp(node->val.str, "float") == 0) return VAR_FLOAT;
+                if (strcmp(node->val.str, "bool") == 0) return VAR_BOOL;
             }
 
             return expr_var_type(node->first_child);
@@ -446,6 +466,7 @@ static var_type_t current_func_ret_type(void) {
                     if (strcmp(t->val.str, "float") == 0) return VAR_FLOAT;
                     if (strcmp(t->val.str, "char") == 0) return VAR_CHAR;
                     if (strcmp(t->val.str, "int") == 0) return VAR_INT;
+                    if (strcmp(t->val.str, "bool") == 0) return VAR_BOOL;
                 }
             }
         }
@@ -1096,6 +1117,35 @@ int compile_expr(nu_ast_node_t *node, int target_reg) {
             return target_reg;
         }
 
+        case AST_LAND:
+        case AST_LOR: {
+            nu_ast_node_t *left = node->first_child;
+            nu_ast_node_t *right = left ? left->next_sibling : NULL;
+            if (!left || !right) return target_reg;
+
+            compile_expr(left, target_reg);
+            emit(EMIT_CMPI(target_reg, 0));
+            size_t jmp_idx = code_buf->count;
+            if (node->type == AST_LAND) emit(EMIT_JZ(0));
+            else emit(EMIT_JNZ(0));
+
+            compile_expr(right, target_reg);
+            emit(EMIT_CMPI(target_reg, 0));
+            size_t set_false = code_buf->count;
+            emit(EMIT_JZ(0));
+            emit(EMIT_LOAD(target_reg, 1));
+            size_t skip = code_buf->count;
+            emit(EMIT_JMP(0));
+            size_t false_pc = code_buf->count;
+            emit(EMIT_LOAD(target_reg, 0));
+            size_t end_pc = code_buf->count;
+
+            code_buf->instructions[jmp_idx] = (node->type == AST_LAND) ? EMIT_JZ(end_pc) : EMIT_JNZ(end_pc);
+            code_buf->instructions[set_false] = EMIT_JZ(false_pc);
+            code_buf->instructions[skip] = EMIT_JMP(end_pc);
+            return target_reg;
+        }
+
         case AST_CAST: {
             nu_ast_node_t *operand = node->first_child;
 
@@ -1591,6 +1641,7 @@ void compile_node(nu_ast_node_t *node) {
                     if (pc->type == AST_PARAM_NAME) name = pc->val.str;
                     if (pc->type == AST_TYPE_SPEC && pc->val.str && strcmp(pc->val.str, "char") == 0) type = VAR_CHAR;
                     if (pc->type == AST_TYPE_SPEC && pc->val.str && strcmp(pc->val.str, "float") == 0) type = VAR_FLOAT;
+                    if (pc->type == AST_TYPE_SPEC && pc->val.str && strcmp(pc->val.str, "bool") == 0) type = VAR_BOOL;
                 }
                 if (!name) continue;
                 symb *sym = symtab_add(SymTable, name, type);
@@ -1839,7 +1890,7 @@ void compile_node(nu_ast_node_t *node) {
             break;
         }
 
-	case AST_WHILE_STMT: {
+        case AST_WHILE_STMT: {
             nu_ast_node_t *cond = node->first_child;
             nu_ast_node_t *body = cond ? cond->next_sibling : NULL;
 
@@ -1881,6 +1932,82 @@ void compile_node(nu_ast_node_t *node) {
 
             g_loop_depth--;
 
+            break;
+        }
+
+        case AST_DO_WHILE_STMT: {
+            nu_ast_node_t *body = node->first_child;
+            nu_ast_node_t *cond = body ? body->next_sibling : NULL;
+            if (!body || !cond) break;
+
+            if (g_loop_depth >= MAX_LOOP_DEPTH) {
+                fprintf(stderr, _("Loop Error: Exceeded Maximum loop depth!\n"));
+                break;
+            }
+
+            size_t start_pc = code_buf->count;
+            loop_context_t *ctx = &g_loop_stack[g_loop_depth++];
+            ctx->start_pc = start_pc;
+            ctx->break_count = 0;
+            ctx->is_switch = 0;
+
+            compile_node(body);
+
+            size_t cond_pc = code_buf->count;
+            ctx->start_pc = cond_pc;
+
+            int cond_reg = R14;
+            compile_expr(cond, cond_reg);
+            emit(EMIT_CMPI(cond_reg, 0));
+            emit(EMIT_JNZ(start_pc));
+
+            size_t exit_pc = code_buf->count;
+            for (size_t i = 0; i < ctx->break_count; i++) {
+                code_buf->instructions[ctx->break_jumps[i]] = EMIT_JMP(exit_pc);
+            }
+            g_loop_depth--;
+            break;
+        }
+
+        case AST_FOR_STMT: {
+            nu_ast_node_t *init = node->first_child;
+            nu_ast_node_t *cond = init ? init->next_sibling : NULL;
+            nu_ast_node_t *step = cond ? cond->next_sibling : NULL;
+            nu_ast_node_t *body = step ? step->next_sibling : NULL;
+            if (!init || !cond || !step || !body) break;
+
+            compile_node(init);
+
+            if (g_loop_depth >= MAX_LOOP_DEPTH) {
+                fprintf(stderr, _("Loop Error: Exceeded Maximum loop depth!\n"));
+                break;
+            }
+
+            size_t cond_pc = code_buf->count;
+            int cond_reg = R14;
+            compile_expr(cond, cond_reg);
+            emit(EMIT_CMPI(cond_reg, 0));
+            size_t jz_idx = code_buf->count;
+            emit(EMIT_JZ(0));
+
+            loop_context_t *ctx = &g_loop_stack[g_loop_depth++];
+            ctx->start_pc = cond_pc;
+            ctx->break_count = 0;
+            ctx->is_switch = 0;
+
+            compile_node(body);
+
+            size_t step_pc = code_buf->count;
+            ctx->start_pc = step_pc;
+            compile_node(step);
+            emit(EMIT_JMP(cond_pc));
+
+            size_t exit_pc = code_buf->count;
+            code_buf->instructions[jz_idx] = EMIT_JZ(exit_pc);
+            for (size_t i = 0; i < ctx->break_count; i++) {
+                code_buf->instructions[ctx->break_jumps[i]] = EMIT_JMP(exit_pc);
+            }
+            g_loop_depth--;
             break;
         }
 
@@ -2002,6 +2129,7 @@ void compile_node(nu_ast_node_t *node) {
         case AST_CONST_DECL:
         case AST_CHAR_DECL:
         case AST_FLOAT_DECL:
+        case AST_BOOL_DECL:
         case AST_INT_DECL: {
             nu_ast_node_t *var_node = node->first_child;
             nu_ast_node_t *val_node = var_node
@@ -2016,10 +2144,8 @@ void compile_node(nu_ast_node_t *node) {
             symb *sym = symtab_lookup(SymTable, var_name);
 
             if (!sym) {
-                var_type_t type =
-                    node->type == AST_CHAR_DECL
-                        ? VAR_CHAR
-                        : (node->type == AST_FLOAT_DECL ? VAR_FLOAT : VAR_INT);
+                var_type_t type = decl_var_type(node->type);
+                if (node->type == AST_CHAR_DECL) type = VAR_CHAR;
 
                 sym = symtab_add(SymTable, var_name, type);
 
@@ -2123,6 +2249,62 @@ void compile_node(nu_ast_node_t *node) {
         case AST_ASSIGN_STMT:
             compile_expr(node, R1);
             break;
+
+        case AST_THROW_STMT: {
+            nu_ast_node_t *val = node->first_child;
+            if (val) compile_expr(val, R1);
+            else emit(EMIT_LOAD(R1, 0));
+            emit(EMIT_THROW(R1));
+            break;
+        }
+
+        case AST_TRY_STMT: {
+            nu_ast_node_t *try_block = node->first_child;
+            nu_ast_node_t *catch_ident = try_block ? try_block->next_sibling : NULL;
+            nu_ast_node_t *catch_block = catch_ident ? catch_ident->next_sibling : NULL;
+            if (!try_block || !catch_ident || !catch_block || catch_ident->type != AST_IDENT) break;
+
+            size_t try_start = code_buf->count;
+            compile_node(try_block);
+            size_t try_end = code_buf->count;
+            size_t jmp_end_idx = code_buf->count;
+            emit(EMIT_JMP(0));
+
+            size_t catch_pc = code_buf->count;
+            /* bind thrown value (VM puts it in R0) to catch var */
+            {
+                const char *name = catch_ident->val.str ? catch_ident->val.str : "e";
+                symb *sym = symtab_lookup(SymTable, name);
+                if (!sym || sym->scope != SCOPE_LOCAL) {
+                    sym = symtab_add(SymTable, name, VAR_INT);
+                    if (sym) {
+                        sym->scope = SCOPE_LOCAL;
+                        if (!sym->storage_allocated) {
+                            sym->location = alloc_stack_offset(4);
+                            sym->storage_allocated = sym->location != 0;
+                        }
+                    }
+                }
+                if (sym) {
+                    if (sym->scope == SCOPE_GLOBAL) {
+                        if (!sym->storage_allocated) { sym->location = alloc_global_storage(4); sym->storage_allocated = sym->location >= 0; }
+                        emit(EMIT_LOAD(R14, RAM_SIZE - 4));
+                        emit(EMIT_STORE_MEM(R0, R14, global_fp_offset(sym->location)));
+                    } else {
+                        if (!sym->storage_allocated) { sym->location = alloc_stack_offset(4); sym->storage_allocated = sym->location != 0; }
+                        emit(EMIT_STF(R0, sym->location));
+                    }
+                }
+            }
+            compile_node(catch_block);
+            size_t end_pc = code_buf->count;
+            code_buf->instructions[jmp_end_idx] = EMIT_JMP(end_pc);
+
+            if (!bytecode_add_exception(code_buf, try_start, try_end, catch_pc)) {
+                fprintf(stderr, _("Error: failed to register exception handler (table full or invalid range)\n"));
+            }
+            break;
+        }
 
         default:
             for (nu_ast_node_t *child = node->first_child;

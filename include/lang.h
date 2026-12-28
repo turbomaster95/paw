@@ -57,8 +57,14 @@
     X(AST_CASE_STMT) \
     X(AST_FLOAT_DECL) \
     X(AST_ADDR) \
-    X(AST_DEREF)
-
+    X(AST_DEREF) \
+    X(AST_BOOL_DECL) \
+    X(AST_FOR_STMT) \
+    X(AST_DO_WHILE_STMT) \
+    X(AST_LAND) \
+    X(AST_LOR) \
+    X(AST_TRY_STMT) \
+    X(AST_THROW_STMT)
 
 typedef enum {
 #define DEFINE_ENUM(name) name,

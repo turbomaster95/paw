@@ -41,6 +41,8 @@ int errcnt = 0;
 "<-"                    { return(LARROW); }
 "<<"                    { return(SHL); }
 ">>"                    { return(SHR); }
+"&&"                    { return(ANDAND); }
+"||"                    { return(OROR); }
 
 "func"                  { return(FUNC); }
 "funcptr"               { return(FUNCPTR); }
@@ -55,6 +57,14 @@ int errcnt = 0;
 "if"                    { return(IF); }
 "else"                  { return(ELSE); }
 "while"                 { return(WHILE); }
+"for"                   { return(FOR); }
+"do"                    { return(DO); }
+"bool"                  { return(BOOL); }
+"true"                  { return(TRUE); }
+"false"                 { return(FALSE); }
+"try"                   { return(TRY); }
+"catch"                 { return(CATCH); }
+"throw"                 { return(THROW); }
 "break"                 { return(BREAK); }
 "continue"              { return(CONTINUE); }
 "switch"                { return(SWITCH); }

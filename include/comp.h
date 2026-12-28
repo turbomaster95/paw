@@ -7,7 +7,7 @@
 #define MAX_BUFFER_SIZE 8192
 
 enum TokenTypes {
-    TOKEN_EOF = 0,
+    TOKEN_EOF = 256,
     IDENTIFIER,
     CONSTANT,
     STRING_LITERAL,
@@ -38,7 +38,17 @@ enum TokenTypes {
     SWITCH,
     CASE,
     DEFAULT,
-    FLOAT
+    FLOAT,
+    FOR,
+    DO,
+    BOOL,
+    TRUE,
+    FALSE,
+    ANDAND,
+    OROR,
+    TRY,
+    CATCH,
+    THROW
 };
 
 typedef enum {
@@ -48,7 +58,8 @@ typedef enum {
     VAR_CHAR,
     VAR_UNKNOWN,
     VAR_FUNCPTR,
-    VAR_FLOAT
+    VAR_FLOAT,
+    VAR_BOOL
 } var_type_t;
 
 typedef enum {
